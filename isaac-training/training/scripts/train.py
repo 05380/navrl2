@@ -189,6 +189,11 @@ def main(cfg):
         cfg.device,
         step_dt=float(env.dt * env.substeps),
     )
+    print(
+        "[NavRL]: dynamic obstacle encoder: "
+        f"{policy.dynamic_encoder_type} "
+        f"({policy.dynamic_encoder_parameter_count:,} parameters)"
+    )
     if policy.auxiliary_sequence_buffer is not None:
         horizon_pairs = ", ".join(
             f"{seconds:g}s={steps} steps"
@@ -205,6 +210,7 @@ def main(cfg):
     if cfg.get("checkpoint", None) is not None:
         checkpoint_path = os.path.expanduser(str(cfg.checkpoint))
         checkpoint_state = torch.load(checkpoint_path, map_location=cfg.device)
+        policy.validate_checkpoint_dynamic_encoder(checkpoint_state)
         missing_keys, unexpected_keys = policy.load_state_dict(checkpoint_state, strict=False)
         if missing_keys or unexpected_keys:
             print("[NavRL]: checkpoint loaded with non-strict key match.")

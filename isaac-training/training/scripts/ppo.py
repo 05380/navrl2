@@ -7,6 +7,7 @@ from einops.layers.torch import Rearrange
 from torchrl.modules import ProbabilisticActor
 from torchrl.envs.transforms import CatTensors
 from multi_horizon import MultiHorizonSequenceBuffer, horizon_seconds_to_steps
+from obstacle_transformer import ObstacleTokenTransformer
 from utils import ValueNorm, make_mlp, IndependentNormal, Actor, GAE, make_batch, IndependentBeta, BetaActor, vec_to_world
 
 class PPO(TensorDictModuleBase):
@@ -27,10 +28,31 @@ class PPO(TensorDictModuleBase):
         ).to(self.device)
         
         # Dynamic obstacle information extractor
-        dynamic_obstacle_network = nn.Sequential(
-            Rearrange("n c w h -> n (c w h)"),
-            make_mlp([128, 64])
-        ).to(self.device)
+        dynamic_encoder_cfg = cfg.feature_extractor.get("dynamic_encoder", {})
+        self.dynamic_encoder_type = str(
+            dynamic_encoder_cfg.get("type", "mlp")
+        ).strip().lower()
+        if self.dynamic_encoder_type == "mlp":
+            dynamic_obstacle_network = nn.Sequential(
+                Rearrange("n c w h -> n (c w h)"),
+                make_mlp([128, 64]),
+            ).to(self.device)
+        elif self.dynamic_encoder_type == "obstacle_transformer":
+            dynamic_obstacle_network = ObstacleTokenTransformer(
+                descriptor_dim=10,
+                output_dim=64,
+                d_model=int(dynamic_encoder_cfg.get("d_model", 32)),
+                num_heads=int(dynamic_encoder_cfg.get("num_heads", 4)),
+                num_layers=int(dynamic_encoder_cfg.get("num_layers", 2)),
+                ffn_dim=int(dynamic_encoder_cfg.get("ffn_dim", 64)),
+                dropout=float(dynamic_encoder_cfg.get("dropout", 0.0)),
+                mask_epsilon=float(dynamic_encoder_cfg.get("mask_epsilon", 1e-6)),
+            ).to(self.device)
+        else:
+            raise ValueError(
+                "algo.feature_extractor.dynamic_encoder.type must be either "
+                f"'mlp' or 'obstacle_transformer', got {self.dynamic_encoder_type!r}."
+            )
 
         # Feature extractor
         self.feature_extractor = TensorDictSequential(
@@ -153,6 +175,9 @@ class PPO(TensorDictModuleBase):
 
 
         self.__call__(dummy_input)
+        self.dynamic_encoder_parameter_count = sum(
+            parameter.numel() for parameter in dynamic_obstacle_network.parameters()
+        )
 
         # Initialize network
         def init_(module):
@@ -174,6 +199,22 @@ class PPO(TensorDictModuleBase):
         actions_world = vec_to_world(actions, tensordict["agents", "observation", "direction"])
         tensordict["agents", "action"] = actions_world
         return tensordict
+
+    def validate_checkpoint_dynamic_encoder(self, state_dict):
+        checkpoint_uses_transformer = any(
+            "feature_extractor" in key and key.endswith("cls_token")
+            for key in state_dict
+        )
+        checkpoint_encoder_type = (
+            "obstacle_transformer" if checkpoint_uses_transformer else "mlp"
+        )
+        if checkpoint_encoder_type != self.dynamic_encoder_type:
+            raise ValueError(
+                "Dynamic-obstacle encoder mismatch: checkpoint uses "
+                f"{checkpoint_encoder_type!r}, but the current config selects "
+                f"{self.dynamic_encoder_type!r}. Set "
+                "algo.feature_extractor.dynamic_encoder.type to match the checkpoint."
+            )
 
     def _init_auxiliary_predictor(self):
         for module in self.auxiliary_predictor.modules():
@@ -302,8 +343,11 @@ class PPO(TensorDictModuleBase):
         # tensordict: (num_env, num_frames, dim), batchsize = num_env * num_frames
         next_tensordict = tensordict["next"]
         with torch.no_grad():
-            next_tensordict = torch.vmap(self.feature_extractor)(next_tensordict) # calculate features for next state value calculation
-            next_values = self.critic(next_tensordict)["state_value"]
+            next_batch_size = tuple(next_tensordict.batch_size)
+            flat_next_tensordict = next_tensordict.reshape(-1)
+            self.feature_extractor(flat_next_tensordict)
+            next_values = self.critic(flat_next_tensordict)["state_value"]
+            next_values = next_values.reshape(*next_batch_size, *next_values.shape[1:])
         rewards = tensordict["next", "agents", "reward"] # Reward obtained by state transition
         dones = tensordict["next", "terminated"] # Whether the next states are terminal states
 

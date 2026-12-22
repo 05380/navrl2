@@ -99,8 +99,14 @@ def main(cfg):
         cfg.device,
         step_dt=float(env.dt * env.substeps),
     )
+    print(
+        "[NavRL]: dynamic obstacle encoder: "
+        f"{policy.dynamic_encoder_type} "
+        f"({policy.dynamic_encoder_parameter_count:,} parameters)"
+    )
     if checkpoint_path is not None:
         checkpoint_state = torch.load(checkpoint_path, map_location=cfg.device)
+        policy.validate_checkpoint_dynamic_encoder(checkpoint_state)
         missing_keys, unexpected_keys = policy.load_state_dict(checkpoint_state, strict=False)
         if missing_keys or unexpected_keys:
             print("[NavRL]: checkpoint loaded with non-strict key match.")
