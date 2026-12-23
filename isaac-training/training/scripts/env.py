@@ -21,6 +21,7 @@ import omni.isaac.orbit.sim as sim_utils
 import omni.isaac.orbit.utils.math as math_utils
 from omni.isaac.orbit.assets import RigidObject, RigidObjectCfg
 import time
+from actor_lidar import ActorLidarStream, actor_ray_pattern, actor_body_state, dynamic_first_returns, rotate_vectors
 
 
 def _range_to_tuple(value):
@@ -390,6 +391,13 @@ class NavigationEnv(IsaacEnv):
         self.lidar_vbeams = cfg.sensor.lidar_vbeams
         self.lidar_hres = cfg.sensor.lidar_hres
         self.lidar_hbeams = int(360/self.lidar_hres)
+        # Stage 1: optional, separate sensor. Legacy critic/reward observations
+        # keep their original shapes, ranges and measurement path.
+        self.actor_lidar_cfg = cfg.sensor.get("actor_lidar", {})
+        self.actor_lidar_enabled = bool(self.actor_lidar_cfg.get("enabled", False))
+        self.actor_lidar_sensor = None
+        self.actor_lidar_stream = None
+        self.actor_sensor_time = 0.0
         stuck_cfg = cfg.get("stuck", {})
         self.stuck_window = max(1, int(stuck_cfg.get("window", 40)))
         self.stuck_progress_eps = float(stuck_cfg.get("progress_eps", 0.005))
@@ -506,6 +514,26 @@ class NavigationEnv(IsaacEnv):
         self.lidar = RayCaster(ray_caster_cfg)
         self.lidar._initialize_impl()
         self.lidar_resolution = (self.lidar_hbeams, self.lidar_vbeams) 
+        if self.actor_lidar_enabled:
+            ac = self.actor_lidar_cfg
+            self.actor_lidar_stream = ActorLidarStream(ac, self.num_envs, self.device)
+            pattern = patterns.BpearlPatternCfg(
+                horizontal_res=360.0 / self.actor_lidar_stream.h,
+                vertical_ray_angles=tuple(torch.linspace(
+                    float(ac.get("vertical_fov", [-7., 52.])[0]),
+                    float(ac.get("vertical_fov", [-7., 52.])[1]),
+                    self.actor_lidar_stream.v).tolist()),
+            )
+            pattern.func = actor_ray_pattern
+            self.actor_lidar_sensor = RayCaster(RayCasterCfg(
+                prim_path="/World/envs/env_.*/Hummingbird_0/base_link",
+                offset=RayCasterCfg.OffsetCfg(pos=tuple(ac.get("mount_position", [0., 0., .1]))),
+                attach_yaw_only=False, pattern_cfg=pattern,
+                max_distance=self.actor_lidar_stream.max_range,
+                update_period=0.0, debug_vis=False,
+                mesh_prim_paths=["/World/ground"],
+            ))
+            self.actor_lidar_sensor._initialize_impl()
         
         # start and target 
         with torch.device(self.device):
@@ -1089,6 +1117,19 @@ class NavigationEnv(IsaacEnv):
                 }),
             }).expand(self.num_envs)
         }, shape=[self.num_envs], device=self.device)
+        if self.actor_lidar_enabled:
+            actor_shapes = {
+                "actor_lidar": (2, int(self.actor_lidar_cfg.get("horizontal_bins", 72)),
+                                int(self.actor_lidar_cfg.get("vertical_bins", 16))),
+                "actor_state": (14,), "actor_scan_age": (1,), "actor_scan_ready": (1,),
+            }
+            for name, shape in actor_shapes.items():
+                self.observation_spec["agents", "observation", name] = UnboundedContinuousTensorSpec(
+                    (self.num_envs, *shape), device=self.device)
+            self.observation_spec["agents", "observation", "actor_scan_id"] = UnboundedContinuousTensorSpec(
+                (self.num_envs, 1), dtype=torch.long, device=self.device)
+            self.observation_spec["agents", "observation", "actor_is_init"] = DiscreteTensorSpec(
+                2, (self.num_envs, 1), dtype=torch.bool, device=self.device)
         
         # Action Spec
         self.action_spec = CompositeSpec({
@@ -1630,6 +1671,13 @@ class NavigationEnv(IsaacEnv):
         self.observation_delay_reset_mask[env_ids] = True
         self.action_delay_reset_mask[env_ids] = True
         self.dyn_obs_frame_drop_reset_mask[env_ids] = True
+        if self.actor_lidar_stream is not None:
+            self.actor_lidar_stream.reset(env_ids)
+            # Orbit reset samples drift even when its range is (0,0). Preserve
+            # the environment RNG so this optional sensor cannot shift tasks.
+            devices = [torch.device(self.device)] if torch.device(self.device).type == "cuda" else []
+            with torch.random.fork_rng(devices=devices):
+                self.actor_lidar_sensor.reset(env_ids)
 
         self.stats[env_ids] = 0.  
         
@@ -1647,6 +1695,41 @@ class NavigationEnv(IsaacEnv):
         if (self.cfg.env_dyn.num_obstacles != 0):
             self.move_dynamic_obstacle()
         self.lidar.update(self.dt)
+        if self.actor_lidar_enabled:
+            self.actor_sensor_time += float(self.dt * self.substeps)
+
+    def _compute_actor_sensor_observation(self):
+        """Capture first returns from static terrain and moving geometry together.
+
+        Do not reuse or modify the legacy LiDAR buffers: they define existing
+        critic inputs, reward, collision checks and the wall-follow teacher.
+        """
+        stream = self.actor_lidar_stream
+        stream.set_training(self.training)
+        ids = stream.due(self.actor_sensor_time)
+        if ids.numel():
+            sensor = self.actor_lidar_sensor
+            # Acquisition is scheduled by elapsed physics time. Force a fresh
+            # static scan here, including directly after a partial env reset.
+            sensor.update(0.0, force_recompute=True)
+            data = sensor.data
+            q = data.quat_w[ids]
+            origins = data.pos_w[ids] + rotate_vectors(q, sensor.ray_starts[ids, 0])
+            directions = rotate_vectors(q[:, None], sensor.ray_directions[ids])
+            static_ranges = (data.ray_hits_w[ids] - origins[:, None]).norm(dim=-1)
+            ranges = static_ranges
+            if self.cfg.env_dyn.num_obstacles != 0:
+                count = self.dyn_obs_state.shape[0]
+                cylinders = torch.arange(count, device=self.device) >= count // 2
+                dynamic_ranges = dynamic_first_returns(
+                    origins, directions, self.dyn_obs_state[:, :3], self.dyn_obs_size,
+                    cylinders, stream.max_range,
+                )
+                ranges = torch.minimum(static_ranges, dynamic_ranges)
+            body_state = actor_body_state(
+                self.root_state[ids, 0], self.target_pos[ids, 0], self.target_dir[ids, 0])
+            stream.capture(ids, ranges, body_state, self.actor_sensor_time, self.training)
+        return stream.observation(self.actor_sensor_time)
     
     # get current states/observation
     def _compute_state_and_obs(self):
@@ -1934,6 +2017,11 @@ class NavigationEnv(IsaacEnv):
             "dynamic_obstacle": dyn_obs_states
         }
         obs = self._apply_observation_delay(obs)
+        if self.actor_lidar_enabled:
+            # Added after the legacy delay: actor noise/timing are independent.
+            obs.update(self._compute_actor_sensor_observation())
+            # Episode boundary is current control state, never a delayed packet.
+            obs["actor_is_init"] = (self.progress_buf == 0).reshape(self.num_envs, 1)
 ####
 
         # -----------------Reward Calculation-----------------

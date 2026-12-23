@@ -4,7 +4,6 @@ import wandb
 import numpy as np
 from typing import Iterable, Union
 from tensordict.tensordict import TensorDict
-from omni_drones.utils.torchrl import RenderCallback
 from torchrl.envs.utils import ExplorationType, set_exploration_type
 
 class ValueNorm(nn.Module):
@@ -389,6 +388,8 @@ def evaluate(
     prefix: str="eval",
     eval_task_mode: str=None,
 ):
+    # Keep tensor-only policy utilities usable in CPU tests without Isaac.
+    from omni_drones.utils.torchrl import RenderCallback
     base_env = getattr(env, "base_env", env)
     prev_task_mode = getattr(base_env, "eval_task_mode", None)
     prev_training = getattr(base_env, "training", None)
@@ -403,15 +404,22 @@ def evaluate(
 
     render_callback = RenderCallback(interval=2)
     
-    with set_exploration_type(exploration_type):
-        trajs = env.rollout(
-            max_steps=env.max_episode_length,
-            policy=policy,
-            callback=render_callback,
-            auto_reset=True,
-            break_when_any_done=False,
-            return_contiguous=False,
-        )
+    previous_policy_mode = policy.training
+    policy.reset_memory()
+    policy.set_training_mode(False)
+    try:
+        with set_exploration_type(exploration_type):
+            trajs = env.rollout(
+                max_steps=env.max_episode_length,
+                policy=policy,
+                callback=render_callback,
+                auto_reset=True,
+                break_when_any_done=False,
+                return_contiguous=False,
+            )
+    finally:
+        policy.reset_memory()
+        policy.set_training_mode(previous_policy_mode)
     done = trajs.get(("next", "done")) 
     first_done = torch.argmax(done.long(), dim=1).cpu() # idx of first done will be return for each trajs
 

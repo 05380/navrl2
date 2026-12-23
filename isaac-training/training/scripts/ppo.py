@@ -8,14 +8,74 @@ from torchrl.modules import ProbabilisticActor
 from torchrl.envs.transforms import CatTensors
 from multi_horizon import MultiHorizonSequenceBuffer, horizon_seconds_to_steps
 from obstacle_transformer import ObstacleTokenTransformer
+from actor_lidar_attention import LidarAttentionEncoder
+from sru_memory import LSTMCell, SRULSTMCell, recurrent_gae, sequence_minibatches
 from utils import ValueNorm, make_mlp, IndependentNormal, Actor, GAE, make_batch, IndependentBeta, BetaActor, vec_to_world
 
 class PPO(TensorDictModuleBase):
-    def __init__(self, cfg, observation_spec, action_spec, device, step_dt=None):
+    def __init__(self, cfg, observation_spec, action_spec, device, step_dt=None, actor_sensor_cfg=None):
         super().__init__()
         self.cfg = cfg
         self.device = device
         self.n_agents, self.action_dim = action_spec.shape
+        self.actor_observation_mode = str(cfg.actor.get("observation_mode", "legacy"))
+        if self.actor_observation_mode not in ("legacy", "lidar_attention", "lidar_sru", "lidar_lstm"):
+            raise ValueError("actor.observation_mode must be legacy, lidar_attention, lidar_sru or lidar_lstm.")
+        self.is_recurrent = self.actor_observation_mode in ("lidar_sru", "lidar_lstm")
+        self.actor_memory = None
+        self.actor_memory_head = None
+        self._runtime_memory = None  # Not a buffer: never copied by weight synchronization.
+        recurrent_cfg = cfg.actor.get("recurrent", {})
+        self.sequence_length = int(recurrent_cfg.get("sequence_length", 128))
+        if self.sequence_length < 1:
+            raise ValueError("sequence_length must be positive.")
+        self.actor_feature_extractor = None
+        if self.actor_observation_mode != "legacy":
+            if not actor_sensor_cfg or not actor_sensor_cfg.get("enabled", False):
+                raise ValueError("LiDAR Actor requires sensor.actor_lidar.enabled=true.")
+            for name in ("auxiliary", "behavior_cloning"):
+                if cfg.feature_extractor.get(name, {}).get("enabled", False):
+                    raise ValueError("LiDAR Actor requires feature_extractor." + name + ".enabled=false.")
+            attention = cfg.actor.get("attention", {})
+            d_model = int(attention.get("d_model", 64))
+            heads = int(attention.get("num_heads", 4))
+            layers = int(attention.get("num_layers", 1))
+            encoder = LidarAttentionEncoder(actor_sensor_cfg, d_model, heads, layers)
+            if self.is_recurrent:
+                hidden = int(recurrent_cfg.get("hidden_size", 256))
+                if hidden < 1:
+                    raise ValueError("hidden_size must be positive.")
+                encoder.output = nn.Identity()  # spatial+scalar fusion directly into memory
+                memory_cell = SRULSTMCell if self.actor_observation_mode == "lidar_sru" else LSTMCell
+                self.actor_memory = memory_cell(encoder.fused_dim, hidden).to(device)
+                # Age/ready remain visible between 10Hz packets at control rate.
+                self.actor_memory_head = nn.Sequential(
+                    nn.Linear(hidden + 2, 256), nn.ELU(), nn.Linear(256, 256), nn.ELU()).to(device)
+            keys = [("agents", "observation", k) for k in
+                    ("actor_lidar", "actor_state", "actor_scan_age", "actor_scan_ready")]
+            required = keys + ([("agents", "observation", k) for k in
+                               ("actor_scan_id", "actor_is_init")] if self.is_recurrent else [])
+            for key in required:
+                if key not in observation_spec.keys(True, True):
+                    raise ValueError("Missing actor observation spec: " + str(key))
+            self.actor_feature_extractor = TensorDictModule(
+                encoder, keys, ["_actor_embedding" if self.is_recurrent else "_actor_feature"]).to(device)
+            # Tensor-only metadata survives collector copying. Legacy state_dicts
+            # remain unchanged; new checkpoints must match input semantics too.
+            signature = [2, encoder.h, encoder.v, encoder.max_range,
+                         *actor_sensor_cfg.get("vertical_fov", [-7., 52.]),
+                         *actor_sensor_cfg.get("mount_position", [0., 0., .1]),
+                         float(actor_sensor_cfg.get("min_range", .1)),
+                         float(actor_sensor_cfg.get("frequency_hz", 10.)),
+                         int(actor_sensor_cfg.get("latency_frames", 1)), d_model, heads, layers,
+                         float(cfg.actor.action_limit)]
+            self.register_buffer("_actor_observation_signature", torch.tensor(signature, dtype=torch.float64, device=device))
+            if self.is_recurrent:
+                # Keep existing SRU signatures/checkpoints unchanged; LSTM is v4.
+                signature[0] = 3 if self.actor_observation_mode == "lidar_sru" else 4
+                # Version, hidden dimension, packet-gated updates, control dt.
+                signature += [hidden, 1, float(step_dt if step_dt is not None else .016)]
+                self._actor_observation_signature = torch.tensor(signature, dtype=torch.float64, device=device)
 
         
         # Feature extractor for LiDAR
@@ -143,7 +203,9 @@ class PPO(TensorDictModuleBase):
 
         # Actor etwork
         self.actor = ProbabilisticActor(
-            TensorDictModule(BetaActor(self.action_dim), ["_feature"], ["alpha", "beta"]),
+            TensorDictModule(BetaActor(self.action_dim),
+                             ["_actor_feature" if self.actor_feature_extractor is not None else "_feature"],
+                             ["alpha", "beta"]),
             in_keys=["alpha", "beta"],
             out_keys=[("agents", "action_normalized")], 
             distribution_class=IndependentBeta,
@@ -166,7 +228,12 @@ class PPO(TensorDictModuleBase):
             feature_extractor_params += list(self.auxiliary_predictor.parameters())
         self.feature_extractor_params = feature_extractor_params
         self.feature_extractor_optim = torch.optim.Adam(self.feature_extractor_params, lr=cfg.feature_extractor.learning_rate)
-        self.actor_optim = torch.optim.Adam(self.actor.parameters(), lr=cfg.actor.learning_rate)
+        self.actor_params = list(self.actor.parameters())
+        if self.actor_feature_extractor is not None:
+            self.actor_params += list(self.actor_feature_extractor.parameters())
+        if self.is_recurrent:
+            self.actor_params += list(self.actor_memory.parameters()) + list(self.actor_memory_head.parameters())
+        self.actor_optim = torch.optim.Adam(self.actor_params, lr=cfg.actor.learning_rate)
         self.critic_optim = torch.optim.Adam(self.critic.parameters(), lr=cfg.critic.learning_rate,)
 
         # Dummy Input for nn lazymodule
@@ -175,6 +242,7 @@ class PPO(TensorDictModuleBase):
 
 
         self.__call__(dummy_input)
+        self.reset_memory()
         self.dynamic_encoder_parameter_count = sum(
             parameter.numel() for parameter in dynamic_obstacle_network.parameters()
         )
@@ -191,14 +259,99 @@ class PPO(TensorDictModuleBase):
 
     def __call__(self, tensordict):
         self.feature_extractor(tensordict)
+        if self.actor_feature_extractor is not None:
+            self._actor_features_online(tensordict)
         self.actor(tensordict)
         self.critic(tensordict)
+        return self._world_action(tensordict)
 
+    def act(self, tensordict):
+        """Actor-only inference: the new path needs no privileged critic inputs."""
+        if self.actor_feature_extractor is not None:
+            self._actor_features_online(tensordict)
+        else:
+            self.feature_extractor(tensordict)
+        self.actor(tensordict)
+        return self._world_action(tensordict)
+
+    def reset_memory(self, mask=None):
+        if mask is None:
+            self._runtime_memory = None
+        elif self._runtime_memory is not None:
+            mask = mask.reshape(-1).bool()
+            h, c, packet = self._runtime_memory
+            h[mask], c[mask], packet[mask] = 0, 0, -1
+
+    def _actor_features_online(self, td):
+        self.actor_feature_extractor(td)
+        if not self.is_recurrent:
+            return
+        x = td["_actor_embedding"]
+        if x.ndim != 2:
+            raise ValueError("Online recurrent policy requires one step [environment,feature]. Use sequence replay for training.")
+        if self._runtime_memory is None or self._runtime_memory[0].shape[0] != x.shape[0]:
+            h = x.new_zeros(x.shape[0], self.actor_memory.hidden_size)
+            self._runtime_memory = (h, h.clone(), torch.full((x.shape[0], 1), -1, device=x.device, dtype=torch.long))
+        h, c, last_packet = self._runtime_memory
+        obs = td["agents", "observation"]
+        reset = obs["actor_is_init"].bool()
+        packet = obs["actor_scan_id"]
+        last_packet = torch.where(reset, torch.full_like(last_packet, -1), last_packet)
+        update = obs["actor_scan_ready"].bool() & (packet != last_packet)
+        # Public keys survive collector's private-feature exclusion.
+        td["rnn_h"], td["rnn_c"] = h.detach().clone(), c.detach().clone()
+        td["rnn_reset"], td["rnn_update"] = reset.clone(), update.clone()
+        h, c = self.actor_memory.masked_step(x, h, c, reset, update)
+        td["_actor_feature"] = self._memory_features(h, obs)
+        self._runtime_memory = (h.detach(), c.detach(), torch.where(update, packet, last_packet).detach().clone())
+
+    def _memory_features(self, h, obs):
+        timing = torch.cat((torch.log1p(obs["actor_scan_age"].clamp_min(0)), obs["actor_scan_ready"]), -1)
+        return self.actor_memory_head(torch.cat((h, timing), -1))
+
+    def replay_actor(self, sequence):
+        """Differentiable chunk replay; never reads/writes online runtime state."""
+        batch, steps = sequence.batch_size
+        flat = sequence.reshape(-1)
+        self.actor_feature_extractor(flat)
+        x = flat["_actor_embedding"].reshape(batch, steps, -1)
+        h, c = sequence["rnn_h"][:, 0].detach(), sequence["rnn_c"][:, 0].detach()
+        valid = sequence.get("sequence_valid", torch.ones(batch, steps, dtype=torch.bool, device=x.device))
+        features = []
+        for t in range(steps):
+            active = valid[:, t, None]
+            h, c = self.actor_memory.masked_step(x[:, t], h, c,
+                sequence["rnn_reset"][:, t] & active, sequence["rnn_update"][:, t] & active)
+            features.append(self._memory_features(h, sequence[:, t]["agents", "observation"]))
+        return torch.stack(features, 1)
+
+    def _world_action(self, tensordict):
         # Cooridnate change: transform local to world
         actions = (2 * tensordict["agents", "action_normalized"] * self.cfg.actor.action_limit) - self.cfg.actor.action_limit
         actions_world = vec_to_world(actions, tensordict["agents", "observation", "direction"])
         tensordict["agents", "action"] = actions_world
         return tensordict
+
+    def set_training_mode(self, training):
+        # PPO.train is the optimization API, not nn.Module.train(bool).
+        for child in self.children():
+            child.train(training)
+        self.training = bool(training)
+
+    def load_state_dict(self, state_dict, strict=True):
+        incoming = state_dict.get("_actor_observation_signature")
+        has_actor_encoder = any(k.startswith("actor_feature_extractor.") for k in state_dict)
+        if self.actor_feature_extractor is not None:
+            expected = self._actor_observation_signature
+            if incoming is None or incoming.shape != expected.shape or not torch.equal(incoming.to(expected), expected):
+                raise ValueError("Actor architecture/sensor signature mismatch; use matching config and checkpoint. Legacy weights cannot initialize this Actor implicitly.")
+            strict = True  # Never leave a randomly initialized Actor in evaluation.
+        elif incoming is not None or has_actor_encoder:
+            raise ValueError("LiDAR checkpoint requires actor.observation_mode matching its attention/SRU/LSTM architecture.")
+        self.validate_checkpoint_dynamic_encoder(state_dict)
+        result = super().load_state_dict(state_dict, strict=strict)
+        self.reset_memory()
+        return result
 
     def validate_checkpoint_dynamic_encoder(self, state_dict):
         checkpoint_uses_transformer = any(
@@ -356,7 +509,11 @@ class PPO(TensorDictModuleBase):
         next_values = self.value_norm.denormalize(next_values)
 
         # calculate GAE: Generalized Advantage Estimation
-        adv, ret = self.gae(rewards, dones, values, next_values)
+        if self.is_recurrent:
+            adv, ret = recurrent_gae(rewards, dones, tensordict["next", "done"], values, next_values,
+                                     float(self.gae.gamma), float(self.gae.lmbda))
+        else:
+            adv, ret = self.gae(rewards, dones, values, next_values)
         adv_mean = adv.mean()
         adv_std = adv.std()
         adv = (adv - adv_mean) / adv_std.clip(1e-7)
@@ -364,6 +521,20 @@ class PPO(TensorDictModuleBase):
         ret = self.value_norm.normalize(ret)  # normalize return
         tensordict.set("adv", adv)
         tensordict.set("ret", ret)
+        if self.is_recurrent:
+            infos = []
+            for epoch in range(self.cfg.training_epoch_num):
+                for sequence in sequence_minibatches(tensordict, self.sequence_length, self.cfg.num_minibatches):
+                    features = self.replay_actor(sequence)
+                    valid = sequence["sequence_valid"]
+                    samples = sequence[valid]
+                    samples["_actor_feature"] = features[valid]
+                    infos.append(self._update(samples, actor_features_precomputed=True))
+            result = {key: value.item() for key, value in
+                      torch.stack(infos).to_tensordict().apply(torch.mean, batch_size=[]).items()}
+            result["recurrent_updates"] = float(tensordict["rnn_update"].sum())
+            result["auxiliary_mature_samples"] = result["auxiliary_pending_samples"] = 0
+            return result
         auxiliary_batch = None
         if self.auxiliary_sequence_buffer is not None:
             auxiliary_batch = self.auxiliary_sequence_buffer.append(tensordict)
@@ -433,8 +604,14 @@ class PPO(TensorDictModuleBase):
         tensordict,
         demonstration_batch=None,
         auxiliary_batch=None,
+        actor_features_precomputed=False,
     ): # tensordict shape (batch_size, )
         self.feature_extractor(tensordict)
+        if self.is_recurrent and not actor_features_precomputed:
+            raise ValueError("Recurrent PPO updates require contiguous sequence replay.")
+        if self.actor_feature_extractor is not None and not actor_features_precomputed:
+            # Recompute from raw actor observations, not cached rollout features.
+            self.actor_feature_extractor(tensordict)
 
         # Get action from the current policy
         action_dist = self.actor.get_dist(tensordict) # this does an actor forward to get "loc" and "scale" and use them to build multivariate normal distribution
@@ -478,7 +655,7 @@ class PPO(TensorDictModuleBase):
         loss.backward()
 
         feature_grad_norm = nn.utils.clip_grad.clip_grad_norm_(self.feature_extractor_params, max_norm=5.)
-        actor_grad_norm = nn.utils.clip_grad.clip_grad_norm_(self.actor.parameters(), max_norm=5.) # to prevent gradient growing too large
+        actor_grad_norm = nn.utils.clip_grad.clip_grad_norm_(self.actor_params, max_norm=5.)
         critic_grad_norm = nn.utils.clip_grad.clip_grad_norm_(self.critic.parameters(), max_norm=5.)
         self.feature_extractor_optim.step()
         self.actor_optim.step()

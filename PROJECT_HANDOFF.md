@@ -1,6 +1,6 @@
 # ForesightNav 项目交接文档
 
-最后复核：2026-09-11（HEAD/upstream 为 `5e6540b`；当前 8 页论文与本次文档刷新尚未提交）
+最后复核：2026-12-23（本次复核范围：训练端、未提交改动及默认配置；论文和ROS外部副本未重新验收）
 
 项目根目录：`/Users/yoloflps/Downloads/study/navrl2`
 
@@ -12,7 +12,125 @@
 
 若本文档与当前文件冲突，以当前代码、实验原始记录和 `thesis/icra.tex` 为准。不要把讨论设想当成已经实现或已经验证的结果。
 
-### 本轮对话结论速览
+## 2026-12-23 当前训练端交接：新雷达 Actor + SRU（优先阅读）
+
+以下内容描述当前工作树，优先于后文2026-09-11历史记录。**本轮未创建commit或推送GitHub。**
+当前分支`2-14-7-1`，HEAD为`4166fcd2ea563b945fc6e3a237e457bf2b646fdd`；本地upstream引用
+`navrl2/2-14-7-1`与HEAD一致（0/0），未通过fetch重新确认远端。当前未提交修改集中在
+`isaac-training/training/`和本交接文档，不能再套用历史记录中“论文改动尚未提交”的描述。
+动态障碍物Transformer已经包含在HEAD `4166fcd`中，**不是本轮新增成果**。
+
+### 当前默认与已完成工作
+
+- `train.py`和`eval.py`都默认读取`cfg/train.yaml`，现已切换到**新雷达+空间注意力+SRU**。
+  继承链为`train → train_actor_sru → train_actor_lidar → train_legacy → drone/ppo/sim`，无循环。
+  原完整场景/奖励配置移至`train_legacy.yaml`；命令行覆盖方式不变。原`drone.yaml`里的
+  `actor_lidar.enabled=false`是基础值，新配置会覆盖为true，不能只看单个基础YAML判断默认。
+- Actor专用雷达：72×16=**1152条射线**、360°水平/-7°～52°垂直、20m局部量程、
+  10Hz、0.1m盲区。使用静态ray caster与动态方柱/有限高圆柱最近交点，处理遮挡；
+  输出测距和有效性两个通道，按完整机体姿态旋转。属于MID-360启发的规则网格近似，
+  不是其真实扫描方式或点密度复现。
+- Actor只读取雷达及14维自身/目标状态，加扫描年龄/ready；包ID和回合首帧标志控制
+  记忆更新。动态速度/中心/ID真值不直接送Actor；`direction`仅用于原导航系动作转换。
+- 网络：雷达CNN→测量几何位置编码→72个64维Token→Self-Attention→自身/目标Query
+  Cross-Attention→80维融合→256维SRU→Beta三维速度动作。保留普通LSTM与无记忆前馈对照。
+- Critic保留旧144条射线、8维状态和5×10维动态描述的原处理路径；使用HEAD已有的
+  Obstacle Transformer。奖励仍按原信息计算。新Actor/Critic编码器与参数独立。
+- SRU采用参考`/Users/yoloflps/Desktop/sru_lstm设计.rtf`的精化门控。新包才更新记忆，
+  首包未到时不写空数据；跨rollout保留，回合重置先清理；PPO按连续序列重算与反传。
+  默认每环境rollout256控制步、训练块128步。新配置关闭多时间尺度aux、旧单帧BC及teacher。
+- 提供有步数上限的`smoke_actor.py`：真实Isaac入口、2环境×64步×2批，检查观测、
+  回合边界、回放一致性、PPO更新、checkpoint往返；不启动W&B/视频/周期长评估，输出JSON。
+
+### 本次轻度噪声优化（2026-12-23）
+
+优化集中于传感器增强；观测维度、网络结构、checkpoint结构签名、Critic和奖励均不变。
+旧逐点高斯噪声、整帧共同偏移、1%丢点、3%独立重复包、一个采集帧固定延迟继续保留。
+新增参数位于`cfg/drone.yaml`的`sensor.actor_lidar`：
+
+| 参数 | 默认值 | 用途 |
+|---|---|---|
+| `episode_noise_scale` | `[0.5, 1.25]` | 每环境每回合均匀采样，缩放高斯噪声与慢变偏差幅度；不缩放丢包率/延迟 |
+| `velocity_bias_std` | `0.02 m/s` | 各机体系速度分量的慢变测量偏差，缩放前稳态标准差 |
+| `angular_velocity_bias_std` | `0.005 rad/s` | 各角速度分量的慢变测量偏差，缩放前稳态标准差 |
+| `state_bias_tau_seconds` | `2.0 s` | 按真实采集间隔计算相关系数`exp(-dt/tau)`，保持稳态方差 |
+| `burst_drop_prob` | `0.005` | 已有有效包且不在burst中时，每次采集有0.5%概率触发 |
+| `burst_drop_frames` | `2` | 连续阻止2个发布机会，10Hz下名义约200ms |
+
+慢变偏差仅作用于速度/角速度，不模拟姿态、位置或目标漂移；初始偏差从稳态分布采样。
+每回合强度固定，新增运行状态仅在采集时更新，观测读取不推进噪声或计时。
+burst期间扫描、状态、采集时间戳、包ID成对保留，age增长，传感器仍继续采集；恢复时
+发布固定延迟队列中当前应交付的包，不逐一补发断流期间积压数据。首个有效包豁免burst。
+burst可与旧独立repeat叠加，因此2帧不是总陈旧时间上限；也不能把0.5%写成总丢帧率。
+reset只清理对应环境的偏差、强度、burst计数与队列；训练/评估切换清理全部传感器状态。
+使用独立随机数生成器，不消耗环境/PPO全局RNG，不原地修改原始状态或旧传感器缓冲。
+这是待训练验证的工程起点，不是MID-360或里程计标定结果。
+
+### 本轮解决的关键适配问题
+
+| 问题 | 当前处理 |
+|---|---|
+| Actor依赖动态障碍真值，部署观测不一致 | Actor专用感知分支，Critic保留原输入；动态真值仅用于仿真生成雷达交点 |
+| 新雷达改动可能影响旧奖励/观测 | 独立传感器和随机数流，在旧观测延迟处理之后添加Actor字段 |
+| 高频控制重复消费低频扫描 | 公开包ID，只有新交付包更新h/c；age/ready仍进入动作头 |
+| 回合或评估前后记忆串扰 | 局部reset清状态；评估后刷新collector缓存和策略记忆 |
+| 逐帧打乱破坏循环训练 | 连续序列回放、块首采样h/c、padding屏蔽；bootstrap不推进Actor |
+| 超时与终止混用 | 循环GAE在done处截断递推，terminated才禁止bootstrap |
+| checkpoint结构/传感器语义不匹配 | 新模式严格签名检查，前馈v2/SRUv3/LSTMv4互相拒绝隐式加载 |
+| 只有独立白噪声，缺少持续误差/短时断流 | 新增轻度每回合幅度变化、物理时间相关偏差、连续丢包；PPO重放已采集噪声，不重新采样 |
+
+### 文件与配置入口
+
+- 传感器：`scripts/actor_lidar.py`、`scripts/env.py`、`cfg/drone.yaml`。
+- Actor编码/循环PPO：`scripts/actor_lidar_attention.py`、`scripts/sru_memory.py`、`scripts/ppo.py`。
+- 训练/评估适配：`scripts/train.py`、`scripts/eval.py`、`scripts/utils.py`。
+- 配置：默认`train`；显式`train_legacy`、`train_actor_lidar`、`train_actor_lstm`、`train_actor_sru`；
+  另有`smoke_actor`。通用网络设置仍在`cfg/ppo.yaml`。
+- 回归测试：`tests/test_actor_lidar.py`、`test_actor_lidar_attention.py`、`test_actor_sru.py`、
+  `test_actor_smoke.py`；更详细的阶段记录见`docs/actor_sru_plan.md`。
+
+### 下一次训练/评估操作
+
+```bash
+cd isaac-training/training/scripts
+# 在原Isaac/CUDA Python环境，先探测再短程检查。
+python smoke_actor.py --preflight
+python smoke_actor.py
+# 正式训练默认就是新雷达+SRU，环境数按GPU容量调整。
+python train.py headless=true
+python eval.py headless=true checkpoint=/path/to/sru_checkpoint.pt
+# 同一checkpoint的带噪评估；默认评估关闭随机扰动，仍有10Hz与固定延迟。
+python eval.py headless=true checkpoint=/path/to/sru_checkpoint.pt sensor.actor_lidar.train_only=false
+# 仅关闭本次新增增强，保留此前白噪声/独立repeat/固定延迟作对照。
+python train.py headless=true 'sensor.actor_lidar.episode_noise_scale=[1.0,1.0]' sensor.actor_lidar.velocity_bias_std=0 sensor.actor_lidar.angular_velocity_bias_std=0 sensor.actor_lidar.burst_drop_prob=0
+# 关闭全部Actor随机扰动仍保留固定采样率/延迟。
+python train.py headless=true sensor.actor_lidar.noise_enabled=false
+# 旧checkpoint必须选择旧策略；不能直接加载到默认新Actor。
+python eval.py --config-name train_legacy headless=true checkpoint=/path/to/legacy_checkpoint.pt
+```
+
+在zsh中覆盖列表时用引号包住整个参数，例如`'sensor.actor_lidar.episode_noise_scale=[1.0,1.0]'`。
+不同噪声/模型的效果比较需独立训练并保存resolved config、seed、checkpoint和指标；仅用
+同一checkpoint切换评估噪声，测到的是鲁棒性，不是不同训练方案的收益。
+
+### 验证边界与后续事项
+
+- 本机macOS、临时Python3.9/PyTorch2.8/TorchRL0.6/TensorDict0.6 CPU测试环境；无CUDA/Isaac。
+  CPU回归实际执行了几何/时序、真实PPO和collector，但不等同于项目随附版本或真实Isaac验收。
+- **2026-12-23完整回归115项CPU测试通过**，其中传感器40项、循环策略17项。新噪声专项
+  验证稳态方差、物理时间相关性、每回合强度、局部reset、模式切换、RNG隔离、断流恢复，
+  以及真实带噪数据包的在线/切块SRU回放一致性。详见阶段文档末尾。
+- 本轮监督agent因额度限制未完成新增噪声的独立复核；此前架构与smoke已有只读审查，
+  不能把先前结论当成当前新增代码的独立签字。
+- 尚未运行GPU训练、导航效果比较或ROS部署。不能声称成功率、收敛速度或绕墙能力已经提升。
+- 当前仍将自身状态与雷达一同以10Hz采集并延迟；较新本体状态旁路、姿态估计误差、
+  空间连续缺失、时延抖动与更细扫描网格留待实测后决定。本轮没有同时改变这些因素。
+- SRU是学习型压缩记忆，无显式历史点SE(3)变换/障碍跟踪；跨PPO更新采用旧参数采样h/c，
+  没有burn-in。ROS仍是旧策略，禁止直接把新checkpoint交给旧policy server。
+- 原默认rollout从32增至256，显存/吞吐未测，不能直接套用旧1024环境的资源预算。
+- 文档后续论文/ROS章节是历史上下文，本次没有修改论文、重新核验外部ROS副本或更新其指纹。
+
+### 2026-09-11 历史对话结论速览（以下旧状态不可当成本次复核结果）
 
 - 论文主稿是 `thesis/icra.tex`；论文方法叙述的指定代码基准是 commit `6e137e9`，当前工作分支/HEAD 则是 `2-14-7-1` / `5e6540b`。
 - 当前工作树中的论文已压缩到 8 页，正文无 Algorithm；这批论文精简和最新预览尚未提交，不能只检出 HEAD 就认为拿到了当前稿。
@@ -40,7 +158,8 @@
 ### 1.1 当前仓库与版本
 
 - **[当前文件]** 当前分支：`2-14-7-1`
-- **[当前文件]** 当前 HEAD：`5e6540bbd822f73b2ff5ae076c9f561d9fef1086`
+- **[当前文件，2026-12-23]** 当前 HEAD：`4166fcd2ea563b945fc6e3a237e457bf2b646fdd`；
+  `5e6540bbd822f73b2ff5ae076c9f561d9fef1086`为下方历史记录的旧基线。
 - **[当前文件]** 当前 upstream：`navrl2/2-14-7-1`；remote URL：`https://github.com/05380/navrl2.git`。
 - **[已确认口径]** 论文的方法描述必须以提交
   `6e137e952fc075b3804c9addadc074691482df02`
@@ -76,7 +195,9 @@ git status --short
 git diff --stat
 ```
 
-### 1.2 当前提交与工作树状态
+### 1.2 历史提交与工作树状态（2026-09-11）
+
+本节保留历史交接证据；当前HEAD和未提交工作树状态以文档开头2026-12-23训练端交接为准。
 
 用户已在 2026-09-11 14:15:39 +0800 创建并推送提交：
 
@@ -404,6 +525,9 @@ Git ROS 生成 world:  2ea25da8f5884bcd8794466a4e1b606b66cba57b4ae7c45d590f3e37c
 - 不能笼统写成“所有动态障碍物都做三维运动”。更准确的说法是训练环境包含三维运动目标和受限于水平运动的目标。
 
 ## 6. 当前分支新增的起终点和教师策略
+
+2026-12-23补充：起终点设置继续沿用；下述教师/辅助任务属于旧方案，新默认SRU配置已关闭
+teacher、BC和多时间尺度aux。共用场景配置现在位于`cfg/train_legacy.yaml`。
 
 这些内容主要来自 `6e137e9` 之后的提交，必须与论文基准版本区分。
 
@@ -862,9 +986,11 @@ Table III 位于混合静态/动态环境，1,000 次试验：
 
 ### 10.1 训练示例
 
+以下为旧策略历史示例，已补`train_legacy`防止误用新默认。新SRU训练命令见文档开头。
+
 ```bash
 cd /Users/yoloflps/Downloads/study/navrl2/isaac-training/training/scripts
-python train.py \
+python train.py --config-name train_legacy \
   headless=false \
   env.num_envs=1024 \
   env.num_obstacles=350 \
@@ -882,7 +1008,7 @@ python train.py \
 
 ```bash
 cd /Users/yoloflps/Downloads/study/navrl2/isaac-training/training/scripts
-python eval.py \
+python eval.py --config-name train_legacy \
   headless=false \
   env.num_envs=1024 \
   env.num_obstacles=350 \
@@ -1243,7 +1369,7 @@ grep -c '<collision' \
 3. 视频结构建议：方法概览、四类环境、动态交互、大型非凸结构绕行、感知叠加、代表性失败、定量摘要。
 4. 若使用 `ros1 real/` Phase 1，必须清楚说明当前动态描述符是否为零，避免将仅靠占据变化的结果表述成显式动态速度预测。
 
-## 14. 本交接文档生成时的验证状态
+## 14. 历史交接验证状态（2026-09-11，非本次复核）
 
 - 已核对当前分支为 `2-14-7-1`，HEAD 与 upstream 均为 `5e6540bbd822f73b2ff5ae076c9f561d9fef1086`，ahead/behind 为 `0/0`；当前工作树另有论文、Fig. 2、正式 PDF/构建产物和本交接文档的未提交修改。
 - 已对照当前 `thesis/icra.tex` 核对 Fig. 1--6、Table I--III 和主要实验文字；当前没有 Algorithm 环境、算法编号或正文算法引用。论文为单文件正文，使用本地 IEEEtran class/bst 和 `thesis/ref.bib`。
@@ -1264,7 +1390,7 @@ grep -c '<collision' \
 
 可把下面内容作为新会话第一条消息：
 
-> 请先完整阅读 `/Users/yoloflps/Downloads/study/navrl2/PROJECT_HANDOFF.md`，再核对 `git status`、HEAD、论文主稿和所有 ROS1 路径。论文方法描述以 commit `6e137e952fc075b3804c9addadc074691482df02` 为依据；当前分支和 upstream 基线是 `5e6540bbd822f73b2ff5ae076c9f561d9fef1086`。当前无作者论文为 8 页、正文没有 Algorithm，并统一以 `thesis/icra.pdf` 为论文输出；`thesis/icra.tex`、Fig. 2、PDF/构建产物和交接文档仍有未提交修改。最新可见的仿真部署传输快照是 `/Users/yoloflps/Downloads/ros1 2 18.27.45`，完整 `RLock + navigation_epoch` 修复只在该快照的 `navigation.py`；Ubuntu 真正运行的是 `/home/wzf/navrl1_ws/src/ros1`，必须先核对 `rospack find` 和 SHA-256。不要 reset、clean 或覆盖现有修改，也不要把 Git 内 ROS1、下载副本、Ubuntu 运行树和 `ros1 real/` 混成一个版本。
+> 请先阅读 `/Users/yoloflps/Downloads/study/navrl2/PROJECT_HANDOFF.md` 开头的2026-12-23训练端交接，以及`isaac-training/training/docs/actor_sru_plan.md`，再核对Git状态。上次核验HEAD是`4166fcd2ea563b945fc6e3a237e457bf2b646fdd`，新雷达Actor、空间注意力、SRU/序列PPO、普通LSTM对照及初步噪声增强仍在未提交工作树。train/eval默认已经使用新雷达+SRU，旧checkpoint需显式train_legacy；Critic与奖励保留原路径，新方案关闭aux/BC/teacher。CPU检查不能代替Isaac/GPU实测，ROS尚未适配新策略。文档后半论文/ROS记录属于历史上下文，不要直接复用旧HEAD、外部路径和hash。不要reset、clean或覆盖现有修改。
 
 ## 16. 接手时推荐先阅读的文件
 

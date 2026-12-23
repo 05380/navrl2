@@ -1,0 +1,11 @@
+# Same sensor, hidden size, packet gating and sequence PPO as the SRU profile.
+defaults:
+  - train_actor_sru
+  - _self_
+
+algo:
+  actor:
+    observation_mode: lidar_lstm
+
+wandb:
+  name: navigation_actor_lidar_lstm

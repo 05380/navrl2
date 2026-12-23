@@ -1,0 +1,23 @@
+# Stage2 asymmetric feed-forward baseline. Select with --config-name train_actor_lidar.
+defaults:
+  - train_legacy
+  - _self_
+
+sensor:
+  actor_lidar:
+    enabled: true
+
+algo:
+  actor:
+    observation_mode: lidar_attention
+  feature_extractor:
+    auxiliary:
+      enabled: false
+    behavior_cloning:
+      enabled: false
+
+wall_teacher:
+  enabled: false
+
+wandb:
+  name: navigation_actor_lidar_attention

@@ -188,7 +188,9 @@ def main(cfg):
         transformed_env.action_spec,
         cfg.device,
         step_dt=float(env.dt * env.substeps),
+        actor_sensor_cfg=cfg.sensor.get("actor_lidar", {}),
     )
+    print(f"[NavRL]: Actor observation mode: {policy.actor_observation_mode}")
     print(
         "[NavRL]: dynamic obstacle encoder: "
         f"{policy.dynamic_encoder_type} "
@@ -351,6 +353,13 @@ def main(cfg):
                 eval_task_mode=eval_task_mode,
             )
             info.update(eval_info)
+            if policy.actor_observation_mode != "legacy":
+                # Evaluation used/reset the same env. Refresh the collector's
+                # cached observations for both new baselines. Recurrent policy
+                # copies also need independent runtime reset.
+                collector.reset()
+                collector.policy.reset_memory()
+                policy.reset_memory()
             print_eval_metrics(eval_info, prefix="eval", label=eval_label)
             print("\n[NavRL]: evaluation done.")
         

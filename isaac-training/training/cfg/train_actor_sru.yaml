@@ -1,0 +1,16 @@
+# Stage3: same observations as stage2, packet-gated SRU and sequence PPO.
+defaults:
+  - train_actor_lidar
+  - _self_
+
+algo:
+  actor:
+    observation_mode: lidar_sru
+    recurrent:
+      hidden_size: 256
+      sequence_length: 128
+  training_frame_num: 256 # 4.096s at default control dt; memory crosses rollouts
+  num_minibatches: 4
+
+wandb:
+  name: navigation_actor_lidar_sru

@@ -46,11 +46,7 @@ def print_eval_metrics(eval_info, prefix="eval", label="eval"):
 
 def set_policy_eval_mode(policy):
     # PPO.train() is overloaded for optimization, so avoid calling policy.eval().
-    nn.Module.train(policy.feature_extractor, False)
-    nn.Module.train(policy.actor, False)
-    nn.Module.train(policy.critic, False)
-    nn.Module.train(policy.value_norm, False)
-    policy.training = False
+    policy.set_training_mode(False)
 
 
 @hydra.main(config_path=FILE_PATH, config_name="train", version_base=None)
@@ -98,7 +94,9 @@ def main(cfg):
         transformed_env.action_spec,
         cfg.device,
         step_dt=float(env.dt * env.substeps),
+        actor_sensor_cfg=cfg.sensor.get("actor_lidar", {}),
     )
+    print(f"[NavRL]: Actor observation mode: {policy.actor_observation_mode}")
     print(
         "[NavRL]: dynamic obstacle encoder: "
         f"{policy.dynamic_encoder_type} "

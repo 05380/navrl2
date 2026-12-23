@@ -36,6 +36,14 @@ algo:
       phase_balance_exponent: 0.5
   
   actor:
+    observation_mode: legacy # legacy, lidar_attention, lidar_sru, lidar_lstm
+    recurrent:
+      hidden_size: 256
+      sequence_length: 128 # control steps, not LiDAR frames
+    attention:
+      d_model: 64
+      num_heads: 4
+      num_layers: 1
     learning_rate: 5e-4
     clip_ratio: 0.1
     action_limit: 2.0 # m/s

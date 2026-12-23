@@ -1,0 +1,22 @@
+# Bounded integration check, not a learning-performance experiment.
+defaults:
+  - train_actor_sru
+  - _self_
+
+headless: true
+env:
+  num_envs: 2
+  max_episode_length: 48
+algo:
+  training_frame_num: 64
+  training_epoch_num: 1
+  num_minibatches: 2
+  actor:
+    recurrent:
+      sequence_length: 32
+wandb:
+  mode: disabled
+
+smoke:
+  batches: 2
+  report_path: null # Default: Hydra run directory / actor_smoke_report.json.
