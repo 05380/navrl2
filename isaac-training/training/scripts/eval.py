@@ -4,12 +4,7 @@ import datetime
 import os
 
 import hydra
-import torch
-import torch.nn as nn
-import wandb
-from omni.isaac.kit import SimulationApp
-from torchrl.envs.transforms import Compose, TransformedEnv
-from torchrl.envs.utils import ExplorationType
+from isaac_runtime import start_simulation
 
 FILE_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "cfg")
 
@@ -51,15 +46,19 @@ def set_policy_eval_mode(policy):
 
 @hydra.main(config_path=FILE_PATH, config_name="train", version_base=None)
 def main(cfg):
-    sim_app = SimulationApp(
-        {
-            "headless": cfg.headless,
-            "anti_aliasing": 1,
-            "extra_args": [
-                "--/persistent/isaac/asset_root/default=http://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/2023.1.0"
-            ],
-        }
-    )
+    sim_app = start_simulation(cfg)
+    try:
+        run_eval(cfg)
+    finally:
+        sim_app.close()
+
+
+def run_eval(cfg):
+    import torch
+    import wandb
+    from omegaconf import OmegaConf
+    from torchrl.envs.transforms import Compose, TransformedEnv
+    from torchrl.envs.utils import ExplorationType
 
     checkpoint_value = cfg.get("checkpoint", None)
     checkpoint_path = os.path.expanduser(str(checkpoint_value)) if checkpoint_value is not None else None
@@ -69,7 +68,7 @@ def main(cfg):
         project=cfg.wandb.project,
         name=f"{cfg.wandb.name}/eval/{checkpoint_name}/{datetime.datetime.now().strftime('%m-%d_%H-%M')}",
         entity=cfg.wandb.entity,
-        config=cfg,
+        config=OmegaConf.to_container(cfg, resolve=True),
         mode=cfg.wandb.mode,
         id=wandb.util.generate_id(),
     )
@@ -133,7 +132,6 @@ def main(cfg):
     print_eval_metrics(eval_info, prefix="eval", label=eval_label)
 
     wandb.finish()
-    sim_app.close()
 
 
 if __name__ == "__main__":

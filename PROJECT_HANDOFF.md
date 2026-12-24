@@ -1,6 +1,6 @@
 # ForesightNav 项目交接文档
 
-最后复核：2026-12-23（本次复核范围：训练端、未提交改动及默认配置；论文和ROS外部副本未重新验收）
+最后复核：2026-12-24（训练端 Isaac Sim 5.1.0 适配；论文和 ROS 外部副本未重新验收）
 
 项目根目录：`/Users/yoloflps/Downloads/study/navrl2`
 
@@ -12,9 +12,27 @@
 
 若本文档与当前文件冲突，以当前代码、实验原始记录和 `thesis/icra.tex` 为准。不要把讨论设想当成已经实现或已经验证的结果。
 
-## 2026-12-23 当前训练端交接：新雷达 Actor + SRU（优先阅读）
+## 2026-12-24 训练端交接 · Isaac Sim 5.1.0
 
-以下内容描述当前工作树，优先于后文2026-09-11历史记录。**本轮未创建commit或推送GitHub。**
+目标机是 Ubuntu，用户通过 uv 安装了 Isaac Sim Python 包。操作说明见
+[ISAAC_SIM_5_1.md](isaac-training/ISAAC_SIM_5_1.md)。在 `isaac-training` 目录用原 uv 环境的 Python
+依次执行 `navrl51.py install`、`check`、`smoke`、`trial`，最后 `train`。5.1 不运行旧 `setup.sh`。
+本次开始时 HEAD 为 `f98f4b2`，前一轮 SRU 改动已在该提交。下方的 Git 状态记录只反映当时情况。
+
+- `isaac_runtime.py` 管理启动和后端选择。5.1 使用 `isaac51.py` 与 `isaac51_lidar.py`，
+  复用原 Hummingbird USD、飞控、转子、地形和任务。无窗口时默认关闭评估视频，
+  保留数值评估。5.1 会读取 PhysX 实际步长，不能假设精确等于 0.016 秒。
+- 新启动器固定 5.1，原 `train.py`、`eval.py` 和 `smoke_actor.py` 可自动选择后端。
+  `NAVRL_ISAAC=legacy` 选择旧仿真接口，`--config-name train_legacy` 选择旧策略，两项互相独立。
+- 本机用 uv 临时环境（Python 3.11、PyTorch 2.7.0、TorchRL 0.6.0、TensorDict 0.6.2、
+  Warp 1.9.1）通过 121 项 CPU 回归。独立复核覆盖了真实 USD 的关节引用和初始高度、转子顺序、
+  局部重置、Warp 射线。从解压包使用模拟物理接口运行了 1024 条样本的正式训练循环，验证了 W&B 离线记录、
+  评估、权重保存与重载。尚无真实 5.1 Kit、GPU、飞行或学习效果结论，优先看目标机 smoke 的
+  `physics.lift_m`、`physics_dt`、`status` 及 trial 的最终权重路径。
+
+## 2026-12-23 训练端交接：新雷达 Actor + SRU
+
+以下为 2026-12-23 当日记录。下述 SRU 改动随后已提交至 `f98f4b2`。
 当前分支`2-14-7-1`，HEAD为`4166fcd2ea563b945fc6e3a237e457bf2b646fdd`；本地upstream引用
 `navrl2/2-14-7-1`与HEAD一致（0/0），未通过fetch重新确认远端。当前未提交修改集中在
 `isaac-training/training/`和本交接文档，不能再套用历史记录中“论文改动尚未提交”的描述。
@@ -158,7 +176,7 @@ python eval.py --config-name train_legacy headless=true checkpoint=/path/to/lega
 ### 1.1 当前仓库与版本
 
 - **[当前文件]** 当前分支：`2-14-7-1`
-- **[当前文件，2026-12-23]** 当前 HEAD：`4166fcd2ea563b945fc6e3a237e457bf2b646fdd`；
+- **[当前文件，2026-12-24]** 当前 HEAD 为 `f98f4b2`；
   `5e6540bbd822f73b2ff5ae076c9f561d9fef1086`为下方历史记录的旧基线。
 - **[当前文件]** 当前 upstream：`navrl2/2-14-7-1`；remote URL：`https://github.com/05380/navrl2.git`。
 - **[已确认口径]** 论文的方法描述必须以提交
@@ -197,7 +215,7 @@ git diff --stat
 
 ### 1.2 历史提交与工作树状态（2026-09-11）
 
-本节保留历史交接证据；当前HEAD和未提交工作树状态以文档开头2026-12-23训练端交接为准。
+本节保留历史交接证据；当前HEAD和未提交工作树状态以文档开头2026-12-24训练端交接及实时 Git 状态为准。
 
 用户已在 2026-09-11 14:15:39 +0800 创建并推送提交：
 
@@ -1390,7 +1408,7 @@ grep -c '<collision' \
 
 可把下面内容作为新会话第一条消息：
 
-> 请先阅读 `/Users/yoloflps/Downloads/study/navrl2/PROJECT_HANDOFF.md` 开头的2026-12-23训练端交接，以及`isaac-training/training/docs/actor_sru_plan.md`，再核对Git状态。上次核验HEAD是`4166fcd2ea563b945fc6e3a237e457bf2b646fdd`，新雷达Actor、空间注意力、SRU/序列PPO、普通LSTM对照及初步噪声增强仍在未提交工作树。train/eval默认已经使用新雷达+SRU，旧checkpoint需显式train_legacy；Critic与奖励保留原路径，新方案关闭aux/BC/teacher。CPU检查不能代替Isaac/GPU实测，ROS尚未适配新策略。文档后半论文/ROS记录属于历史上下文，不要直接复用旧HEAD、外部路径和hash。不要reset、clean或覆盖现有修改。
+> 请先阅读 `PROJECT_HANDOFF.md` 开头的 2026-12-24 交接、`isaac-training/ISAAC_SIM_5_1.md` 和 `isaac-training/training/docs/actor_sru_plan.md`，再核对 Git 状态。上次核验 HEAD 为 `f98f4b2`，已含新雷达 Actor 和 SRU。新增 Isaac Sim 5.1.0 后端面向 Ubuntu 上现有的 uv 虚拟环境，请先核对目标机的 smoke 报告和 trial 日志。CPU 检查不能代替 GPU 验收。旧策略用 train_legacy，旧仿真接口用 NAVRL_ISAAC=legacy。ROS 尚未适配新策略。后半论文和 ROS 内容属于历史记录。不要 reset、clean 或覆盖已有修改。
 
 ## 16. 接手时推荐先阅读的文件
 

@@ -62,10 +62,12 @@ python multi-robot-navigation.py
 ```
 
 ## I. Training in NVIDIA Isaac Sim
+For **Isaac Sim 5.1.0 on Ubuntu with uv**, use the [5.1 training guide](isaac-training/ISAAC_SIM_5_1.md) and `isaac-training/navrl51.py`. The installation instructions below apply to the original 2023.1 Orbit environment.
+
 This section provides the steps for training your own RL agent with the NavRL framework in Isaac Sim. **If you are not interested in training the agent yourself, feel free to skip this section and jump straight to the deployment section.**
 
 
-### Isaac Sim Installation
+### Legacy Isaac Sim Installation
 This project was developed using **Isaac Sim version 2023.1.0-hotfix.1**, released in November 2023. **Please make sure you download and use this exact version, as using a different version may lead to errors due to version incompatibility.** Also, ensure that you have [conda](https://docs.anaconda.com/miniconda/) installed.
 
 If you have already downloaded Isaac Sim version 2023.1.0-hotfix.1, you can skip the following steps. Otherwise, please follow the instructions below to download the legacy version of Isaac Sim, as the official installation does not support legacy version downloads. 

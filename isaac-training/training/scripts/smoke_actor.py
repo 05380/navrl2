@@ -7,17 +7,22 @@ Examples (original Isaac environment):
     python smoke_actor.py algo.actor.observation_mode=lidar_attention
 """
 import copy
-import importlib.util
+from importlib import metadata
 import json
 import math
 import platform
 import sys
 from pathlib import Path
 
+from isaac_runtime import ASSETS, ORBIT_GEOMETRY, backend, discover, prepare_paths, start_simulation
+
 
 def runtime_preflight():
     """Report actual local capabilities; discovery alone is not an Isaac test."""
-    report = {"platform": platform.system(), "python": sys.version.split()[0], "errors": []}
+    report = {"platform": platform.system(), "python": sys.version.split()[0],
+              "executable": sys.executable, "errors": []}
+    prepare_paths()
+    report["backend"] = backend()
     try:
         import torch
         report.update(torch=torch.__version__, cuda_available=torch.cuda.is_available())
@@ -25,11 +30,28 @@ def runtime_preflight():
             report["errors"].append("CUDA is unavailable in this Python environment.")
     except ImportError as exc:
         report["errors"].append("PyTorch import failed: " + str(exc))
-    for name in ("omni.isaac.kit", "torchrl", "tensordict", "hydra", "omni_drones"):
-        try:
-            spec = importlib.util.find_spec(name)
-        except (ImportError, ValueError, AttributeError):
-            spec = None
+    modules = ["torchrl", "tensordict", "hydra", "omni_drones", "trimesh", "einops", "wandb", "yaml", "tqdm"]
+    if report["backend"] == "5.1":
+        modules.append("isaacsim")
+        report["packages"] = {}
+        for package, expected in (("isaacsim", "5.1.0"), ("tensordict", "0.6.2"), ("torchrl", "0.6.0")):
+            try:
+                actual = metadata.version(package)
+            except metadata.PackageNotFoundError:
+                # Standalone Kit may provide modules without wheel metadata.
+                continue
+            report["packages"][package] = actual
+            if actual.split("+")[0].split(".")[:3] != expected.split("."):
+                report["errors"].append(f"Expected {package} {expected}, found {actual}.")
+        if sys.version_info[:2] != (3, 11):
+            report["errors"].append("Isaac Sim 5.1.0 requires Python 3.11.")
+        for asset in (ASSETS / "hummingbird.usd", ASSETS / "hummingbird.yaml", ORBIT_GEOMETRY):
+            if not asset.is_file():
+                report["errors"].append("Missing repo file: " + str(asset))
+    else:
+        modules.append("omni.isaac.kit")
+    for name in modules:
+        spec = discover(name)
         report[name] = getattr(spec, "origin", None) if spec is not None else None
         if spec is None:
             report["errors"].append("Module not discoverable: " + name)
@@ -46,7 +68,7 @@ def validate_smoke_config(cfg):
     if cfg.wall_teacher.enabled or any(cfg.algo.feature_extractor[name].enabled for name in
                                       ("auxiliary", "behavior_cloning")):
         raise ValueError("Smoke checks require teacher, auxiliary and BC disabled.")
-    # The bundled IsaacEnv hardcodes its SimulationContext to cuda:0.
+    # Keep the bounded integration check on the first visible GPU.
     if str(cfg.device) != "cuda:0" or str(cfg.sim.device) != "cuda:0":
         raise ValueError("The current IsaacEnv requires device=sim.device=cuda:0.")
     if int(cfg.smoke.batches) < 2 or int(cfg.algo.training_frame_num) < 2:
@@ -219,6 +241,37 @@ def run_smoke_checks(policy, collector, batches=2):
     return report
 
 
+def check_51_physics(env):
+    """Exercise the real simulator before trusting finite, but possibly frozen, rollouts."""
+    import torch
+    with torch.no_grad():
+        env.reset()
+        drone = env.drone
+        initial = drone.get_state().clone()
+        ids = torch.arange(env.num_envs, device=env.device)
+        # Equal thrust, 15% above total hover thrust, away from the terrain.
+        # Bypass policy noise and the controller to check only the plant.
+        pos = initial[..., :3].clone()
+        pos[..., 2] = 2.
+        drone.set_world_poses(pos, initial[..., 3:7], ids)
+        env.sim.physics_sim_view.flush()
+        env.sim.physics_sim_view.update_articulations_kinematic()
+        throttle_sq = 1.15 * drone.params["mass"] * 9.81 / drone.rotors.KF.sum()
+        command = (2 * throttle_sq - 1).expand(env.num_envs, 1, 4)
+        steps = max(2, round(.32 / env.dt))
+        for _ in range(steps):
+            drone.apply_action(command)
+            env.sim.step(render=False)
+        root = drone.get_state()
+        delta = root[..., :3] - pos
+        _require(torch.isfinite(root).all(), "Nonfinite PhysX drone state.")
+        _require((root[..., 3:7].norm(dim=-1) - 1).abs().max() < .01, "Invalid PhysX quaternion.")
+        _require((delta[..., 2] > .01).all() and (delta[..., 2] < .25).all(),
+                 "Unexpected lift response. Check rotor forces, mass, gravity and physics clock.")
+        _require(delta[..., :2].norm(dim=-1).max() < .05, "Asymmetric rotor response.")
+        return {"steps": steps, "lift_m": delta[:, 0, 2].tolist()}
+
+
 def run_isaac(cfg):
     from hydra.core.hydra_config import HydraConfig
     from omegaconf import OmegaConf
@@ -231,9 +284,7 @@ def run_isaac(cfg):
     try:
         if report["runtime"]["status"] != "ready_to_attempt":
             raise RuntimeError("Isaac preflight failed: " + "; ".join(report["runtime"]["errors"]))
-        from omni.isaac.kit import SimulationApp
-        app = SimulationApp({"headless": cfg.headless, "anti_aliasing": 1, "extra_args": [
-            "--/persistent/isaac/asset_root/default=http://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/2023.1.0"]})
+        app = start_simulation(cfg)
         # Isaac/OmniDrones modules requiring Kit are imported only after startup.
         import random
         import numpy as np
@@ -250,6 +301,9 @@ def run_isaac(cfg):
         np.random.seed(int(cfg.seed))
         torch.manual_seed(int(cfg.seed))
         env = NavigationEnv(cfg)
+        report["physics_dt"] = float(env.dt)
+        if report["runtime"]["backend"] == "5.1":
+            report["physics"] = check_51_physics(env)
         controller = LeePositionController(9.81, env.drone.params).to(cfg.device)
         control_dt = float(env.dt * env.substeps)
         env = TransformedEnv(env, Compose(VelController(controller, yaw_control=False))).train()
@@ -277,12 +331,12 @@ def run_isaac(cfg):
                 env.close()
         finally:
             try:
-                if app is not None:
-                    app.close()
-            finally:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
-                print("[NavRL smoke] " + report.get("status", "failed") + ": " + str(path))
+                print("[NavRL smoke] " + report.get("status", "failed") + ": " + str(path), flush=True)
+            finally:
+                if app is not None:
+                    app.close()
 
 
 if __name__ == "__main__":

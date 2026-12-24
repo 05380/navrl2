@@ -1,25 +1,10 @@
 """Training entrypoint: collect exploratory rollouts, update PPO, and periodically run deterministic evaluation."""
 
-import argparse
-import os
-import hydra
 import datetime
-import wandb
-import torch
-from omegaconf import DictConfig, OmegaConf
-from omni.isaac.kit import SimulationApp
-from ppo import PPO
-from omni_drones.controllers import LeePositionController
-from omni_drones.utils.torchrl.transforms import VelController, ravel_composite
-from omni_drones.utils.torchrl import SyncDataCollector, EpisodeStats
-from torchrl.envs.transforms import TransformedEnv, Compose
-from utils import evaluate, resolve_eval_style, summarize_episode_stats
-from torchrl.envs.utils import ExplorationType
-from demonstration_buffer import DemonstrationBuffer
-from wall_follow_teacher import TeacherRolloutPolicy, WallFollowTeacher
+import os
 
-
-
+import hydra
+from isaac_runtime import start_simulation
 
 FILE_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "cfg")
 
@@ -56,9 +41,26 @@ def print_eval_metrics(eval_info, prefix="eval", label="eval"):
 
 @hydra.main(config_path=FILE_PATH, config_name="train", version_base=None)
 def main(cfg):
-    # Simulation App
-    #sim_app = SimulationApp({"headless": cfg.headless, "anti_aliasing": 1})
-    sim_app = SimulationApp({"headless": cfg.headless, "anti_aliasing": 1, "extra_args": ["--/persistent/isaac/asset_root/default=http://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/2023.1.0"]})
+    sim_app = start_simulation(cfg)
+    try:
+        run_train(cfg)
+    finally:
+        sim_app.close()
+
+
+def run_train(cfg):
+    import torch
+    import wandb
+    from omegaconf import OmegaConf
+    from torchrl.envs.transforms import Compose, TransformedEnv
+    from torchrl.envs.utils import ExplorationType
+    from omni_drones.controllers import LeePositionController
+    from omni_drones.utils.torchrl.transforms import VelController
+    from omni_drones.utils.torchrl import SyncDataCollector, EpisodeStats
+    from ppo import PPO
+    from utils import evaluate, resolve_eval_style, summarize_episode_stats
+    from demonstration_buffer import DemonstrationBuffer
+    from wall_follow_teacher import TeacherRolloutPolicy, WallFollowTeacher
 
     # Use Wandb to monitor training
     if (cfg.wandb.run_id is None):
@@ -66,7 +68,7 @@ def main(cfg):
             project=cfg.wandb.project,
             name=f"{cfg.wandb.name}/{datetime.datetime.now().strftime('%m-%d_%H-%M')}",
             entity=cfg.wandb.entity,
-            config=cfg,
+            config=OmegaConf.to_container(cfg, resolve=True),
             mode=cfg.wandb.mode,
             id=wandb.util.generate_id(),
         )
@@ -75,7 +77,7 @@ def main(cfg):
             project=cfg.wandb.project,
             name=f"{cfg.wandb.name}/{datetime.datetime.now().strftime('%m-%d_%H-%M')}",
             entity=cfg.wandb.entity,
-            config=cfg,
+            config=OmegaConf.to_container(cfg, resolve=True),
             mode=cfg.wandb.mode,
             id=cfg.wandb.run_id,
             resume="must"
@@ -375,8 +377,8 @@ def main(cfg):
 
     ckpt_path = os.path.join(run.dir, "checkpoint_final.pt")
     torch.save(policy.state_dict(), ckpt_path)
+    print("[NavRL] Final checkpoint", os.path.abspath(ckpt_path), flush=True)
     wandb.finish()
-    sim_app.close()
 
 if __name__ == "__main__":
     main()

@@ -394,7 +394,8 @@ def evaluate(
     prev_task_mode = getattr(base_env, "eval_task_mode", None)
     prev_training = getattr(base_env, "training", None)
 
-    env.enable_render(True)
+    record = cfg.viewer.get("record_video", True)
+    env.enable_render(record or not cfg.headless)
     if eval_task_mode is not None and hasattr(base_env, "set_eval_task_mode"):
         base_env.set_eval_task_mode(eval_task_mode)
     if hasattr(base_env, "eval"):
@@ -402,7 +403,7 @@ def evaluate(
     env.eval()
     env.set_seed(seed)
 
-    render_callback = RenderCallback(interval=2)
+    render_callback = RenderCallback(interval=2) if record else None
     
     previous_policy_mode = policy.training
     policy.reset_memory()
@@ -434,15 +435,16 @@ def evaluate(
 
     info = summarize_episode_stats(traj_stats, prefix=prefix)
 
-    # log video
-    recording = wandb.Video(
-        render_callback.get_video_array(axes="t c h w"), 
-        fps=0.5 / (cfg.sim.dt * cfg.sim.substeps), 
-        format="mp4"
-    )
-    info[f"{prefix}/recording"] = recording
-    if prefix == "eval":
-        info["recording"] = recording
+    if record:
+        # log video
+        recording = wandb.Video(
+            render_callback.get_video_array(axes="t c h w"),
+            fps=0.5 / (base_env.dt * base_env.substeps),
+            format="mp4"
+        )
+        info[f"{prefix}/recording"] = recording
+        if prefix == "eval":
+            info["recording"] = recording
 
     env.enable_render(not cfg.headless)
     if prev_task_mode is not None and hasattr(base_env, "set_eval_task_mode"):

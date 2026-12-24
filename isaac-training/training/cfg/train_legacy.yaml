@@ -192,6 +192,7 @@ reward:
     warmup_steps: 20000
 
 viewer:
+  record_video: null  # auto: off for headless 5.1, on for GUI and old Orbit
   eye: [0., 40., 40.]
   lookat: [0., 2.5, 0.]
   resolution: [960, 720]

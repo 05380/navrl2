@@ -5,21 +5,26 @@ import numpy as np
 import trimesh
 from tensordict.tensordict import TensorDict, TensorDictBase
 from torchrl.data import UnboundedContinuousTensorSpec, CompositeSpec, DiscreteTensorSpec
-from omni_drones.envs.isaac_env import IsaacEnv, AgentSpec
-import omni.isaac.orbit.sim as sim_utils
-from omni_drones.robots.drone import MultirotorBase
-from omni.isaac.orbit.assets import AssetBaseCfg
-from omni.isaac.orbit.terrains import TerrainImporterCfg, TerrainImporter, TerrainGeneratorCfg, HfDiscreteObstaclesTerrainCfg
-from omni.isaac.orbit.terrains.height_field.utils import convert_height_field_to_mesh
-from omni.isaac.orbit.utils import configclass
-from omni_drones.utils.torch import euler_to_quaternion, quat_axis
-from omni.isaac.orbit.sensors import RayCaster, RayCasterCfg, patterns
-from omni.isaac.core.utils.viewports import set_camera_view
+from isaac_runtime import backend, prepare_paths
 from utils import vec_to_new_frame, vec_to_world, construct_input
-import omni.isaac.core.utils.prims as prim_utils
-import omni.isaac.orbit.sim as sim_utils
-import omni.isaac.orbit.utils.math as math_utils
-from omni.isaac.orbit.assets import RigidObject, RigidObjectCfg
+
+ISAAC51 = backend() == "5.1"
+if ISAAC51:
+    prepare_paths()
+    from types import SimpleNamespace
+    from isaac51 import IsaacEnv
+    from isaac51_lidar import TerrainLidar, convert_height_field_to_mesh
+else:
+    from omni_drones.envs.isaac_env import IsaacEnv
+    from omni_drones.robots.drone import MultirotorBase
+    import omni.isaac.core.utils.prims as prim_utils
+    import omni.isaac.orbit.sim as sim_utils
+    from omni.isaac.orbit.assets import AssetBaseCfg, RigidObject, RigidObjectCfg
+    from omni.isaac.orbit.terrains import TerrainImporterCfg, TerrainImporter, TerrainGeneratorCfg, HfDiscreteObstaclesTerrainCfg
+    from omni.isaac.orbit.terrains.height_field.utils import convert_height_field_to_mesh
+    from omni.isaac.orbit.utils import configclass
+    from omni.isaac.orbit.sensors import RayCaster, RayCasterCfg, patterns
+from omni_drones.utils.torch import euler_to_quaternion
 import time
 from actor_lidar import ActorLidarStream, actor_ray_pattern, actor_body_state, dynamic_first_returns, rotate_vectors
 
@@ -214,7 +219,7 @@ def _generate_discrete_obstacles_height_field(cfg):
         elif cfg.obstacle_height_mode == "fixed":
             height = float(cfg.obstacle_height_range[0]) / float(cfg.vertical_scale)
         elif cfg.obstacle_height_mode == "range":
-            random_roll = int(np.random.choice(probability_length, 1, p=cfg.obstacle_height_probability))
+            random_roll = int(np.random.choice(probability_length, p=cfg.obstacle_height_probability))
             low = float(cfg.obstacle_height_range[random_roll]) / float(cfg.vertical_scale)
             high = float(cfg.obstacle_height_range[random_roll + 1]) / float(cfg.vertical_scale)
             height = np.random.uniform(low, high)
@@ -355,23 +360,24 @@ def discrete_obstacles_with_curriculum_walls_terrain(difficulty, cfg):
     return meshes, origin
 
 
-@configclass
-class HfDiscreteObstaclesWithWallsTerrainCfg(HfDiscreteObstaclesTerrainCfg):
-    function = discrete_obstacles_with_curriculum_walls_terrain
+if not ISAAC51:
+    @configclass
+    class HfDiscreteObstaclesWithWallsTerrainCfg(HfDiscreteObstaclesTerrainCfg):
+        function = discrete_obstacles_with_curriculum_walls_terrain
 
-    wall_style: int = 0
-    wall_length_range: tuple[float, ...] = (5.0, 7.0, 10.0, 12.0)
-    wall_length_probability: tuple[float, ...] = (0.10, 0.10, 0.80)
-    wall_l_length_range: tuple[float, float] = (8.0, 10.0)
-    wall_u_width_range: tuple[float, float] = (10.0, 12.0)
-    wall_u_depth_range: tuple[float, float] = (3.5, 6.5)
-    wall_thickness_range: tuple[float, float] = (0.35, 0.65)
-    wall_height_range: tuple[float, ...] = (2.0, 4.0, 6.0)
-    wall_height_probability: tuple[float, ...] = (0.0, 1.0)
-    wall_placement_margin: float = 4.0
-    wall_min_separation: float = 4.0
-    wall_obstacle_clearance: float = 0.4
-    wall_sampling_attempts: int = 500
+        wall_style: int = 0
+        wall_length_range: tuple[float, ...] = (5.0, 7.0, 10.0, 12.0)
+        wall_length_probability: tuple[float, ...] = (0.10, 0.10, 0.80)
+        wall_l_length_range: tuple[float, float] = (8.0, 10.0)
+        wall_u_width_range: tuple[float, float] = (10.0, 12.0)
+        wall_u_depth_range: tuple[float, float] = (3.5, 6.5)
+        wall_thickness_range: tuple[float, float] = (0.35, 0.65)
+        wall_height_range: tuple[float, ...] = (2.0, 4.0, 6.0)
+        wall_height_probability: tuple[float, ...] = (0.0, 1.0)
+        wall_placement_margin: float = 4.0
+        wall_min_separation: float = 4.0
+        wall_obstacle_clearance: float = 0.4
+        wall_sampling_attempts: int = 500
 
 
 class NavigationEnv(IsaacEnv):
@@ -497,7 +503,48 @@ class NavigationEnv(IsaacEnv):
         self.init_vels = torch.zeros_like(self.drone.get_velocities())
 
 
-        # LiDAR Intialization
+        if ISAAC51:
+            self.lidar_resolution = (self.lidar_hbeams, self.lidar_vbeams)
+            self.lidar = TerrainLidar(self)
+            if self.actor_lidar_enabled:
+                self.actor_lidar_stream = ActorLidarStream(self.actor_lidar_cfg, self.num_envs, self.device)
+                self.actor_lidar_sensor = TerrainLidar(self, actor=True)
+        else:
+            self._init_orbit_lidar()
+
+        # start and target
+        with torch.device(self.device):
+            # self.start_pos = torch.zeros(self.num_envs, 1, 3)
+            self.target_pos = torch.zeros(self.num_envs, 1, 3)
+
+            # Coordinate change: add target direction variable
+            self.target_dir = torch.zeros(self.num_envs, 1, 3)
+            self.height_range = torch.zeros(self.num_envs, 1, 2)
+            self.prev_drone_vel_w = torch.zeros(self.num_envs, 1 , 3)
+            self.prev_goal_distance = torch.zeros(self.num_envs, 1)
+            self.prev_front_clearance = torch.full((self.num_envs, 1), self.lidar_range)
+            self.stuck_counter = torch.zeros(self.num_envs, 1, dtype=torch.long)
+            self.escape_armed = torch.zeros(self.num_envs, 1, dtype=torch.bool)
+            self.escape_age = torch.zeros(self.num_envs, 1, dtype=torch.long)
+            self.escape_cooldown = torch.zeros(self.num_envs, 1, dtype=torch.long)
+            self.escape_anchor_pos = torch.zeros(self.num_envs, 1, 3)
+            self.escape_anchor_goal_distance = torch.zeros(self.num_envs, 1)
+            self.escape_anchor_clearance = torch.full((self.num_envs, 1), self.lidar_range)
+            self.stall_counter = torch.zeros(self.num_envs, 1, dtype=torch.long)
+            self.stall_anchor_pos = torch.zeros(self.num_envs, 1, 3)
+            self.observation_delay_reset_mask = torch.zeros(self.num_envs, dtype=torch.bool)
+            self.action_delay_reset_mask = torch.zeros(self.num_envs, dtype=torch.bool)
+            self.dyn_obs_frame_drop_reset_mask = torch.zeros(self.num_envs, dtype=torch.bool)
+            self.train_task_mode = self._normalize_task_mode(
+                str(self.cfg.get("train_style", "opposite_crossing"))
+            )
+            self.eval_task_mode = "opposite_crossing"
+            # self.target_pos[:, 0, 0] = torch.linspace(-0.5, 0.5, self.num_envs) * 32.
+            # self.target_pos[:, 0, 1] = 24.
+            # self.target_pos[:, 0, 2] = 2.
+
+
+    def _init_orbit_lidar(self):
         ray_caster_cfg = RayCasterCfg(
             prim_path="/World/envs/env_.*/Hummingbird_0/base_link",
             offset=RayCasterCfg.OffsetCfg(pos=(0.0, 0.0, 0.0)),
@@ -534,40 +581,8 @@ class NavigationEnv(IsaacEnv):
                 mesh_prim_paths=["/World/ground"],
             ))
             self.actor_lidar_sensor._initialize_impl()
-        
-        # start and target 
-        with torch.device(self.device):
-            # self.start_pos = torch.zeros(self.num_envs, 1, 3)
-            self.target_pos = torch.zeros(self.num_envs, 1, 3)
-            
-            # Coordinate change: add target direction variable
-            self.target_dir = torch.zeros(self.num_envs, 1, 3)
-            self.height_range = torch.zeros(self.num_envs, 1, 2)
-            self.prev_drone_vel_w = torch.zeros(self.num_envs, 1 , 3)
-            self.prev_goal_distance = torch.zeros(self.num_envs, 1)
-            self.prev_front_clearance = torch.full((self.num_envs, 1), self.lidar_range)
-            self.stuck_counter = torch.zeros(self.num_envs, 1, dtype=torch.long)
-            self.escape_armed = torch.zeros(self.num_envs, 1, dtype=torch.bool)
-            self.escape_age = torch.zeros(self.num_envs, 1, dtype=torch.long)
-            self.escape_cooldown = torch.zeros(self.num_envs, 1, dtype=torch.long)
-            self.escape_anchor_pos = torch.zeros(self.num_envs, 1, 3)
-            self.escape_anchor_goal_distance = torch.zeros(self.num_envs, 1)
-            self.escape_anchor_clearance = torch.full((self.num_envs, 1), self.lidar_range)
-            self.stall_counter = torch.zeros(self.num_envs, 1, dtype=torch.long)
-            self.stall_anchor_pos = torch.zeros(self.num_envs, 1, 3)
-            self.observation_delay_reset_mask = torch.zeros(self.num_envs, dtype=torch.bool)
-            self.action_delay_reset_mask = torch.zeros(self.num_envs, dtype=torch.bool)
-            self.dyn_obs_frame_drop_reset_mask = torch.zeros(self.num_envs, dtype=torch.bool)
-            self.train_task_mode = self._normalize_task_mode(
-                str(self.cfg.get("train_style", "opposite_crossing"))
-            )
-            self.eval_task_mode = "opposite_crossing"
-            # self.target_pos[:, 0, 0] = torch.linspace(-0.5, 0.5, self.num_envs) * 32.
-            # self.target_pos[:, 0, 1] = 24.
-            # self.target_pos[:, 0, 2] = 2.     
 
-
-    def _design_scene(self):
+    def _spawn_orbit_assets(self):
         # Initialize a drone in prim /World/envs/envs_0
         drone_model = MultirotorBase.REGISTRY[self.cfg.drone.model_name] # drone model class
         cfg = drone_model.cfg_cls(force_sensor=False)
@@ -591,6 +606,9 @@ class NavigationEnv(IsaacEnv):
         cfg_ground = sim_utils.GroundPlaneCfg(color=(0.1, 0.1, 0.1), size=(300., 300.))
         cfg_ground.func("/World/defaultGroundPlane", cfg_ground, translation=(0, 0, 0.01))
 
+    def _design_scene(self):
+        if not ISAAC51:
+            self._spawn_orbit_assets()
         self.map_range = [20.0, 20.0, 4.5]
         wall_cfg = self.cfg.env.get("wall", {})
         self.terrain_occupancy = None
@@ -607,56 +625,47 @@ class NavigationEnv(IsaacEnv):
         self.target_clearance_radius = float(wall_cfg.get("target_clearance_radius", self.spawn_clearance_radius))
         self.position_sample_attempts = max(1, int(wall_cfg.get("position_sample_attempts", 128)))
 
-        terrain_cfg = TerrainImporterCfg(
-            num_envs=self.num_envs,
-            env_spacing=0.0,
-            prim_path="/World/ground",
-            terrain_type="generator",
-            terrain_generator=TerrainGeneratorCfg(
-                seed=0,
-                size=(self.map_range[0]*2, self.map_range[1]*2), 
-                border_width=5.0,
-                num_rows=1, 
-                num_cols=1, 
-                horizontal_scale=0.1,
-                vertical_scale=0.1,
-                slope_threshold=0.75,
-                use_cache=False,
-                color_scheme="height",
-                sub_terrains={
-                    "obstacles": HfDiscreteObstaclesWithWallsTerrainCfg(
-                        horizontal_scale=0.1,
-                        vertical_scale=0.1,
-                        border_width=0.0,
-                        num_obstacles=self.cfg.env.num_obstacles,
-                        obstacle_height_mode="range",
-                        obstacle_width_range=(0.4, 1.1),
-                        obstacle_height_range=[1.0, 1.5, 2.0, 4.0, 6.0],
-                        obstacle_height_probability=[0.1, 0.15, 0.20, 0.55],
-                        platform_width=0.0,
-                        wall_style=int(self.cfg.env.get("wall_style", 0)),
-                        wall_length_range=_sequence_to_tuple(wall_cfg.get("length_range", [5.0, 7.0, 10.0, 12.0])),
-                        wall_length_probability=_sequence_to_tuple(wall_cfg.get("length_probability", [0.10, 0.10, 0.80])),
-                        wall_l_length_range=_range_to_tuple(wall_cfg.get("l_length_range", [8.0, 10.0])),
-                        wall_u_width_range=_range_to_tuple(wall_cfg.get("u_width_range", [10.0, 12.0])),
-                        wall_u_depth_range=_range_to_tuple(wall_cfg.get("u_depth_range", [3.5, 6.5])),
-                        wall_thickness_range=_range_to_tuple(wall_cfg.get("thickness_range", [0.35, 0.65])),
-                        wall_height_range=_sequence_to_tuple(wall_cfg.get("height_range", [2.0, 4.0, 6.0])),
-                        wall_height_probability=_sequence_to_tuple(wall_cfg.get("height_probability", [0.0, 1.0])),
-                        wall_placement_margin=float(wall_cfg.get("placement_margin", 4.0)),
-                        wall_min_separation=float(wall_cfg.get("min_separation", 4.0)),
-                        wall_obstacle_clearance=float(wall_cfg.get("obstacle_clearance", 0.4)),
-                        wall_sampling_attempts=int(wall_cfg.get("sampling_attempts", 500)),
-                    ),
-                },
-            ),
-            visual_material = None,
-            max_init_terrain_level=None,
-            collision_group=-1,
-            debug_vis=True,
+        obstacle_params = dict(
+            horizontal_scale=0.1,
+            vertical_scale=0.1,
+            border_width=0.0,
+            num_obstacles=self.cfg.env.num_obstacles,
+            obstacle_height_mode="range",
+            obstacle_width_range=(0.4, 1.1),
+            obstacle_height_range=[1.0, 1.5, 2.0, 4.0, 6.0],
+            obstacle_height_probability=[0.1, 0.15, 0.20, 0.55],
+            platform_width=0.0,
+            wall_style=int(self.cfg.env.get("wall_style", 0)),
+            wall_length_range=_sequence_to_tuple(wall_cfg.get("length_range", [5.0, 7.0, 10.0, 12.0])),
+            wall_length_probability=_sequence_to_tuple(wall_cfg.get("length_probability", [0.10, 0.10, 0.80])),
+            wall_l_length_range=_range_to_tuple(wall_cfg.get("l_length_range", [8.0, 10.0])),
+            wall_u_width_range=_range_to_tuple(wall_cfg.get("u_width_range", [10.0, 12.0])),
+            wall_u_depth_range=_range_to_tuple(wall_cfg.get("u_depth_range", [3.5, 6.5])),
+            wall_thickness_range=_range_to_tuple(wall_cfg.get("thickness_range", [0.35, 0.65])),
+            wall_height_range=_sequence_to_tuple(wall_cfg.get("height_range", [2.0, 4.0, 6.0])),
+            wall_height_probability=_sequence_to_tuple(wall_cfg.get("height_probability", [0.0, 1.0])),
+            wall_placement_margin=float(wall_cfg.get("placement_margin", 4.0)),
+            wall_min_separation=float(wall_cfg.get("min_separation", 4.0)),
+            wall_obstacle_clearance=float(wall_cfg.get("obstacle_clearance", 0.4)),
+            wall_sampling_attempts=int(wall_cfg.get("sampling_attempts", 500)),
         )
-        terrain_importer = TerrainImporter(terrain_cfg)
-        obstacle_terrain_cfg = terrain_cfg.terrain_generator.sub_terrains["obstacles"]
+        size = (self.map_range[0] * 2, self.map_range[1] * 2)
+        if ISAAC51:
+            obstacle_terrain_cfg = SimpleNamespace(size=size, slope_threshold=0.75, **obstacle_params)
+            self.install_terrain(*discrete_obstacles_with_curriculum_walls_terrain(0, obstacle_terrain_cfg))
+        else:
+            terrain_cfg = TerrainImporterCfg(
+                num_envs=self.num_envs, env_spacing=0.0, prim_path="/World/ground", terrain_type="generator",
+                terrain_generator=TerrainGeneratorCfg(
+                    seed=0, size=size, border_width=5.0, num_rows=1, num_cols=1,
+                    horizontal_scale=0.1, vertical_scale=0.1, slope_threshold=0.75,
+                    use_cache=False, color_scheme="height",
+                    sub_terrains={"obstacles": HfDiscreteObstaclesWithWallsTerrainCfg(**obstacle_params)},
+                ),
+                visual_material=None, max_init_terrain_level=None, collision_group=-1, debug_vis=True,
+            )
+            TerrainImporter(terrain_cfg)
+            obstacle_terrain_cfg = terrain_cfg.terrain_generator.sub_terrains["obstacles"]
         terrain_occupancy = getattr(obstacle_terrain_cfg, "_terrain_occupancy", None)
         wall_occupancy = getattr(obstacle_terrain_cfg, "_wall_occupancy", None)
         wall_height_map = getattr(obstacle_terrain_cfg, "_wall_height_map", None)
@@ -746,10 +755,16 @@ class NavigationEnv(IsaacEnv):
                 origin = [ox, oy, oz]
                 self.dyn_obs_origin[origin_idx+category_idx*self.dyn_obs_num_of_each_category] = torch.tensor(origin, dtype=torch.float, device=self.cfg.device)     
                 self.dyn_obs_state[origin_idx+category_idx*self.dyn_obs_num_of_each_category, :3] = torch.tensor(origin, dtype=torch.float, device=self.cfg.device)                        
-                prim_utils.create_prim(f"/World/Origin{origin_idx+category_idx*self.dyn_obs_num_of_each_category}", "Xform", translation=origin)
+                if not ISAAC51:
+                    prim_utils.create_prim(f"/World/Origin{origin_idx+category_idx*self.dyn_obs_num_of_each_category}", "Xform", translation=origin)
 
-            # Spawn various sizes of dynamic obstacles 
-            if (category_idx < cuboid_category_num):
+            # The same size tensor drives both backends' sensor and reward geometry.
+            if ISAAC51:
+                cylinder = category_idx >= cuboid_category_num
+                obs_width = (category_idx % N_w + 1) * self.dyn_obs_width_res
+                obs_height = self.max_obs_2d_height if cylinder else self.max_obs_3d_height
+                self.add_visuals(self.dyn_obs_num_of_each_category, obs_width, obs_height, cylinder)
+            elif (category_idx < cuboid_category_num):
                 # spawn for 3D dynamic obstacles
                 obs_width = width = float(category_idx+1) * max_obs_width/float(N_w)
                 obs_height = self.max_obs_3d_height
@@ -783,7 +798,8 @@ class NavigationEnv(IsaacEnv):
                     init_state=RigidObjectCfg.InitialStateCfg(),
                 )
                 dynamic_obstacle = RigidObject(cfg=cylinder_cfg)
-            self.dyn_obs_list.append(dynamic_obstacle)
+            if not ISAAC51:
+                self.dyn_obs_list.append(dynamic_obstacle)
             self.dyn_obs_size[category_idx*self.dyn_obs_num_of_each_category:(category_idx+1)*self.dyn_obs_num_of_each_category] \
                 = torch.tensor([obs_width, obs_width, obs_height], dtype=torch.float, device=self.cfg.device)
 
@@ -813,14 +829,15 @@ class NavigationEnv(IsaacEnv):
 
 
         # Step 2: Random sample velocity for roughly every 2 seconds
-        if (self.dyn_obs_step_count % int(2.0/self.cfg.sim.dt) == 0):
+        obstacle_dt = self.dt * self.substeps if ISAAC51 else self.cfg.sim.dt
+        if (self.dyn_obs_step_count % max(1, int(2.0/obstacle_dt)) == 0):
             self.dyn_obs_vel_norm = self.cfg.env_dyn.vel_range[0] + (self.cfg.env_dyn.vel_range[1] \
               - self.cfg.env_dyn.vel_range[0]) * torch.rand(self.dyn_obs_vel.size(0), 1, dtype=torch.float, device=self.cfg.device)
             self.dyn_obs_vel = self.dyn_obs_vel_norm * \
                 (self.dyn_obs_goal - self.dyn_obs_state[:, :3])/torch.norm((self.dyn_obs_goal - self.dyn_obs_state[:, :3]), dim=1, keepdim=True)
 
         # Step 3: Calculate new position update for current timestep
-        self.dyn_obs_state[:, :3] += self.dyn_obs_vel * self.cfg.sim.dt
+        self.dyn_obs_state[:, :3] += self.dyn_obs_vel * obstacle_dt
 
 
         # Step 4: Update Visualized Location in Simulation
@@ -1734,6 +1751,8 @@ class NavigationEnv(IsaacEnv):
     # get current states/observation
     def _compute_state_and_obs(self):
         self.root_state = self.drone.get_state(env_frame=False) # (world_pos, orientation (quat), world_vel_and_angular, heading, up, 4motorsthrust)
+        if ISAAC51:
+            self.lidar.update(0., force_recompute=True)
         self.info["drone_state"][:] = self.root_state[..., :13] # info is for controller
 
         # >>>>>>>>>>>>The relevant code starts from here<<<<<<<<<<<<
@@ -1747,7 +1766,7 @@ class NavigationEnv(IsaacEnv):
         self.lidar_scan = self._apply_lidar_observation_noise(self.lidar_scan_clean)
 
         # Optional render for LiDAR
-        if self._should_render(0):
+        if not ISAAC51 and self._should_render(0):
             self.debug_draw.clear()
             x = self.lidar.data.pos_w[0]
             # set_camera_view(

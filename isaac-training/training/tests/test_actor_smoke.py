@@ -83,12 +83,28 @@ def test_smoke_profile_preserves_sensor_reward_and_dynamic_obstacles():
 
 
 def test_preflight_does_not_report_success_without_cuda_or_isaac(monkeypatch):
+    monkeypatch.setenv("NAVRL_ISAAC", "legacy")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr("smoke_actor.importlib.util.find_spec", lambda name: None)
+    monkeypatch.setattr("smoke_actor.discover", lambda name: None)
     result = runtime_preflight()
     assert result["status"] == "unavailable"
     assert any("CUDA" in item for item in result["errors"])
     assert any("omni.isaac.kit" in item for item in result["errors"])
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr("smoke_actor.importlib.util.find_spec", lambda name: SimpleNamespace(origin="test-only"))
+    monkeypatch.setattr("smoke_actor.discover", lambda name: SimpleNamespace(origin="test-only"))
     assert runtime_preflight()["status"] == "ready_to_attempt"  # Discovery is not a simulation pass.
+
+
+def test_51_preflight_does_not_require_legacy_kit(monkeypatch):
+    monkeypatch.setenv("NAVRL_ISAAC", "5.1")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr("smoke_actor.sys.version_info", (3, 11, 13))
+    versions = {"isaacsim": "5.1.0.0", "torchrl": "0.6.0", "tensordict": "0.6.2"}
+    monkeypatch.setattr("smoke_actor.metadata.version", versions.__getitem__)
+    monkeypatch.setattr("smoke_actor.discover",
+                        lambda name: None if name == "omni.isaac.kit" else SimpleNamespace(origin="test-only"))
+    result = runtime_preflight()
+    assert result["status"] == "ready_to_attempt" and result["backend"] == "5.1"
+    assert "isaacsim" in result and "omni.isaac.kit" not in result
+    versions["torchrl"] = "0.9.0"
+    assert runtime_preflight()["status"] == "unavailable"
