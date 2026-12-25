@@ -1,6 +1,6 @@
 # 验证与实验索引
 
-更新日期为 2026-12-24。本次整理记忆没有重新运行以下历史训练测试。
+更新日期为 2026-12-25。历史验证与本次执行分别记录；V-001 仍为历史证据。
 
 ## V-001 · 5.1 适配的本地 CPU 验证
 
@@ -39,6 +39,53 @@ python -m pytest -q training/tests
 状态为当前新版方案待验证。成功率、碰撞、超时、路径效率、训练吞吐量和显存
 尚无本轮实测结果。历史论文/ROS 数据在 [归档](archive/PROJECT_HANDOFF-2026-12-24.md)，
 本次没有重新确认。不同策略、仿真版本和场景的结果必须单独记录。
+
+## V-004 · 50 Hz 参数与相关 CPU 回归
+
+日期为 2026-12-25，基线为 `a1fdd9c` 加本次工作树修改。环境为本机 macOS arm64，
+使用 `/private/tmp/navrl51-311/bin/python` 临时 CPU 环境，无真实 Kit/GPU。
+
+- Hydra 解析 `train`、`train_actor_lidar`、`train_actor_lstm`、`train_legacy`，
+  确认控制 50 Hz、mini-batches 8、评估/保存 1000。
+- 用真实 ActorLidarStream 在 0–1 秒、0.02 秒步长下检查采集步为 0、5、10…50。
+  用真实序列分批器检查 2/4/8 环境分别产生 4/8/8 批，所有样本恰好覆盖一次。
+- 第一轮沙箱测试为 72 通过、14 失败、1 跳过；13 个失败受 PyTorch 共享内存权限阻止，
+  另一个为旧后端退出漏调 `app.close()`。获准沙箱外复测为 85 通过、1 失败、1 跳过，确认退出缺陷。
+- 修复退出函数后复测 `test_isaac51.py`，11 项通过。其余三个文件此前已通过；
+  合计涉及的 87 项中，86 项已有通过结果，1 项 CUDA 专用测试因本机无 CUDA 跳过。
+  不将分次结果描述为最终代码上的全套单次重跑。
+
+从仓库根目录执行的相关回归命令（临时解释器路径仅属于本机）：
+
+```bash
+/private/tmp/navrl51-311/bin/python -m pytest -q --tb=short --disable-warnings isaac-training/training/tests/test_actor_smoke.py isaac-training/training/tests/test_actor_lidar.py isaac-training/training/tests/test_actor_sru.py isaac-training/training/tests/test_isaac51.py
+/private/tmp/navrl51-311/bin/python -m pytest -q --tb=short --disable-warnings isaac-training/training/tests/test_isaac51.py
+```
+
+证据为本次工具输出，未另存原始日志。新步长下真实飞行动力学稳定性、显存、吞吐量和学习效果仍待目标机验收。
+
+## V-005 · 重复包优化和共享 Critic 的 CPU 回归
+
+日期为 2026-12-25，版本为 `a1fdd9c` 加未提交的 50 Hz 调整及共享雷达改动，
+环境仍为本机 macOS arm64、`/private/tmp/navrl51-311/bin/python`，无 CUDA/Kit。
+
+- 原有相关 62 项通过、1 CUDA 跳过；新增 [15 项专项验证](../../isaac-training/training/tests/test_shared_lidar.py) 全部通过。
+- 最终完整回归 **142 项通过、1 项 CUDA 跳过**，退出码 0，pytest 报告耗时 6.76 秒。
+  [原始 pytest 摘要](evidence/2026-12-25-shared-lidar-pytest.txt) 保存在仓库。
+- 与逐控制步完整编码对照，在线动作/价值、序列输出及参数梯度一致。
+  同时验证跨回合和截断序列、padding、权重同步后的缓存失效、真实 TorchRL PPO 更新、
+  检查点重载、特权信息隔离，以及 next-value 分块估值不推进 Actor 记忆。
+- 受控固定权重测试采用四环境、20 控制步，每五步新包：空间编码样本计数 16 对 80。
+  此为重复编码数量验证，不是目标 GPU profiling，也不证明整体训练加速五倍或导航效果提升。
+
+从仓库根目录执行（采集器需要 PyTorch 共享内存，已获准在沙箱外运行）：
+
+```bash
+/private/tmp/navrl51-311/bin/python -m pytest -q --tb=short --disable-warnings isaac-training/training/tests
+```
+
+默认共享主干、状态 Query 和特权 Critic 的梯度路径测试通过；旧独立 Critic 仍可选择。
+真实 GPU 物理/显存/吞吐、长期训练稳定性和成功率待目标机实验。
 
 ## 以后每次验证应保留什么
 

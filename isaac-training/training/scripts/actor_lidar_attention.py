@@ -1,7 +1,8 @@
-"""Actor-only spatial encoder; no obstacle truth and no temporal state.
+"""Observable spatial encoder shared by the new Actor and privileged Critic.
 
 Adapted from the user's SRU design: spatial self-attention, scalar-query
 cross-attention, then concatenate scalars. SRU mode consumes the fused encoding.
+The shared spatial trunk never consumes obstacle truth or recurrent state.
 """
 import math
 import torch
@@ -82,20 +83,29 @@ class LidarAttentionEncoder(nn.Module):
         tokens = features.flatten(2).transpose(1, 2)
         return tokens + self.position(geometry.flatten(2).transpose(1, 2))
 
-    def encode(self, scan, state, age, ready):
+    def encode_scan(self, scan):
+        """Shared spatial trunk; independent of state, scan age and policy memory."""
         if tuple(scan.shape[-3:]) != (2, self.h, self.v):
             raise ValueError("Actor LiDAR shape does not match sensor configuration.")
         leading = scan.shape[:-3]
+        tokens = self.spatial(self.spatial_tokens(scan.reshape(-1, 2, self.h, self.v)))
+        return tokens.reshape(*leading, *tokens.shape[-2:])
+
+    def fuse_tokens(self, tokens, state, age, ready):
+        """Actor query stays current even when spatial tokens are reused."""
+        leading = tokens.shape[:-2]
         if state.shape != (*leading, 14) or age.shape != (*leading, 1) or ready.shape != (*leading, 1):
             raise ValueError("Actor state/age/ready must match scan batch dimensions.")
-        scan = scan.reshape(-1, 2, self.h, self.v)
+        tokens = tokens.reshape(-1, *tokens.shape[-2:])
         state, age, ready = state.reshape(-1, 14), age.reshape(-1, 1), ready.reshape(-1, 1)
         scalars = torch.cat((state / self.state_scale, torch.log1p(age.clamp_min(0)), ready), -1)
-        tokens = self.spatial(self.spatial_tokens(scan))
         query = self.query(scalars)[:, None]
         summary = self.cross_attention(query, tokens, tokens, need_weights=False)[0][:, 0]
         # No query residual, as in the provided design; retain raw scaled scalars.
         return torch.cat((scalars, summary), -1).reshape(*leading, self.fused_dim)
+
+    def encode(self, scan, state, age, ready):
+        return self.fuse_tokens(self.encode_scan(scan), state, age, ready)
 
     def forward(self, scan, state, age, ready):
         return self.output(self.encode(scan, state, age, ready))

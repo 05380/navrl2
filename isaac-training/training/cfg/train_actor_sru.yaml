@@ -9,8 +9,8 @@ algo:
     recurrent:
       hidden_size: 256
       sequence_length: 128
-  training_frame_num: 256 # 4.096s at default control dt; memory crosses rollouts
-  num_minibatches: 4
+  training_frame_num: 256 # 5.12s at 50 Hz; memory crosses rollouts
+  num_minibatches: 8 # capped by available 128-step chunks (2 per env)
 
 wandb:
   name: navigation_actor_lidar_sru

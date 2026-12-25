@@ -14,8 +14,8 @@ train_style: opposite_crossing # opposite_crossing or wall_crossing
 
 # Total Training Length
 max_frame_num: 14e8 # max frame 
-eval_interval: 1000 # evaluate the policy for every N training steps
-save_interval: 1000
+eval_interval: 1000 # collector/PPO iterations, not episodes; includes iteration 0
+save_interval: 1000 # same iteration counter as evaluation
 
 # Training Environment
 env:

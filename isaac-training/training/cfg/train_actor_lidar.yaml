@@ -8,6 +8,8 @@ sensor:
     enabled: true
 
 algo:
+  critic:
+    lidar_source: actor_shared
   actor:
     observation_mode: lidar_attention
   feature_extractor:

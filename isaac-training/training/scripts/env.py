@@ -1719,7 +1719,7 @@ class NavigationEnv(IsaacEnv):
         """Capture first returns from static terrain and moving geometry together.
 
         Do not reuse or modify the legacy LiDAR buffers: they define existing
-        critic inputs, reward, collision checks and the wall-follow teacher.
+        legacy Critic inputs, reward, collision checks and the wall-follow teacher.
         """
         stream = self.actor_lidar_stream
         stream.set_training(self.training)

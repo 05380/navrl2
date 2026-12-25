@@ -38,17 +38,14 @@ def prepare_paths():
 
 
 def close_simulation(app):
-    """close kit after reports and checkpoints have been written."""
-
-
-    error=sys.exc_info()[1]
-    if backend() == "5.1":
-        if error is not None:
-            traceback.print_exc()
-            app.app.post_uncancellable_quit(130 if isinstance(error, KeyboardInterrupt) else 1)
-        sys.stdout.flush()
-        sys.stderr.flush()
-        app.close()
+    """Close either backend; preserve failures before Kit 5.1 fast shutdown."""
+    error = sys.exc_info()[1]
+    if backend() == "5.1" and error is not None:
+        traceback.print_exc()
+        app.app.post_uncancellable_quit(130 if isinstance(error, KeyboardInterrupt) else 1)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    app.close()
 
 
 def start_simulation(cfg):
