@@ -5,6 +5,7 @@
 [![IsaacSim](https://img.shields.io/badge/IsaacSim-NVIDIA-C0392B.svg)](https://docs.omniverse.nvidia.com/isaacsim/latest/overview.html)
 [![Linux platform](https://img.shields.io/badge/platform-Ubuntu-27AE60.svg)](https://releases.ubuntu.com/22.04/)
 
+本分支的开发状态与下一步见 [项目交接](PROJECT_HANDOFF.md)；设计决策、验证记录和维护方式见 [项目记忆索引](docs/memory/README.md)。后续开发会话遵循 [AGENTS.md](AGENTS.md)。
 
 
 Welcome to the NavRL repository! This repository provides the implementation of the [NavRL](https://ieeexplore.ieee.org/document/10904341) framework, designed to enable robots to safely navigate dynamic environments using Reinforcement Learning. While the original paper focuses on UAV navigation, the NavRL can be extended to any robot that adopts a velocity-based control system.

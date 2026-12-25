@@ -4,7 +4,7 @@ import datetime
 import os
 
 import hydra
-from isaac_runtime import start_simulation
+from isaac_runtime import close_simulation, start_simulation
 
 FILE_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "cfg")
 
@@ -50,7 +50,7 @@ def main(cfg):
     try:
         run_eval(cfg)
     finally:
-        sim_app.close()
+        close_simulation(sim_app)
 
 
 def run_eval(cfg):

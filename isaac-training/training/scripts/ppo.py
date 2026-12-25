@@ -219,7 +219,10 @@ class PPO(TensorDictModuleBase):
         self.value_norm = ValueNorm(1).to(self.device)
 
         # Loss related
-        self.gae = GAE(0.99, 0.95) # generalized adavantage esitmation
+
+
+        
+        self.gae = GAE(0.99, 0.95).to(self.device) # generalized adavantage esitmation
         self.critic_loss_fn = nn.HuberLoss(delta=10) # huberloss (L1+L2): https://pytorch.org/docs/stable/generated/torch.nn.HuberLoss.html
 
         # Optimizer

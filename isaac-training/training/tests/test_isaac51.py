@@ -10,7 +10,7 @@ from hydra import compose, initialize_config_dir
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from isaac_runtime import backend
+from isaac_runtime import backend, close_simulation
 
 
 def test_auto_and_explicit_backend(monkeypatch):
@@ -21,6 +21,27 @@ def test_auto_and_explicit_backend(monkeypatch):
     assert backend() == "5.1"
     monkeypatch.setenv("NAVRL_ISAAC", "legacy")
     assert backend() == "legacy"
+
+
+@pytest.mark.parametrize("backend_name", ["5.1", "legacy"])
+def test_close_preserves_failure_status(monkeypatch, capsys, backend_name):
+    monkeypatch.setenv("NAVRL_ISAAC", backend_name)
+    calls = []
+    app = SimpleNamespace(app=SimpleNamespace(post_uncancellable_quit=calls.append),
+                        close=lambda: calls.append("close"))
+    close_simulation(app)
+    assert calls == ["close"]
+    calls.clear()
+    with pytest.raises(RuntimeError, match="startup failed"):
+        try:
+            raise RuntimeError("startup failed")
+        finally:
+            close_simulation(app)
+    if backend_name == "5.1":
+        assert calls == [1, "close"]
+        assert "RuntimeError: startup failed" in capsys.readouterr().err
+    else:
+        assert calls == ["close"]
 
 
 @pytest.fixture
@@ -35,6 +56,28 @@ def bridge(monkeypatch, tmp_path):
     prepare_paths()
     import isaac51
     return isaac51
+
+
+@pytest.mark.parametrize("render_dt", [.016, 1 / 62])
+def test_time_codes_are_aligned_before_physx_reset(bridge, render_dt):
+    calls = []
+    sim = SimpleNamespace(
+        get_physics_dt=lambda: 1 / 62, get_rendering_dt=lambda: render_dt,
+        set_simulation_dt=lambda *, rendering_dt: calls.append(("render", rendering_dt)),
+        reset=lambda: calls.append("reset"), physics_sim_view=SimpleNamespace(is_valid=True),
+    )
+    env = SimpleNamespace(sim=sim, substeps=1)
+    bridge.IsaacEnv._reset_simulation(env)
+    assert env.dt == 1 / 62
+    assert calls == ([("render", env.dt), "reset"] if render_dt != env.dt else ["reset"])
+
+
+@pytest.mark.parametrize("view", [None, SimpleNamespace(is_valid=False)])
+def test_invalid_physx_view_fails_before_drone_initialization(bridge, view):
+    sim = SimpleNamespace(get_physics_dt=lambda: .02, get_rendering_dt=lambda: .02,
+                reset=lambda: None, physics_sim_view=view)
+    with pytest.raises(RuntimeError, match="PhysX simulation view is invalid"):
+        bridge.IsaacEnv._reset_simulation(SimpleNamespace(sim=sim, substeps=1))
 
 
 class View:

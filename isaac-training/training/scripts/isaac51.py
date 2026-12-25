@@ -194,14 +194,21 @@ class IsaacEnv(EnvBase):
             self._product = rep.create.render_product(camera, tuple(self.cfg.viewer.resolution))
             self._rgb = rep.AnnotatorRegistry.get_annotator("rgb", device="cpu")
             self._rgb.attach([self._product])
-        self.sim.reset()
-        # PhysX stores an integer number of steps/second. A requested .016 s
-        # can resolve to 1/62 s. Use the actual simulation clock everywhere.
+        self._reset_simulation()
+        
+    def _reset_simulation(self):
+
+
+
         self.dt = float(self.sim.get_physics_dt())
         if not math.isfinite(self.dt) or self.dt <= 0:
             raise RuntimeError("PhysX returned an invalid timestep.")
         if not math.isclose(self.dt, self.sim.get_rendering_dt(), rel_tol=1e-5):
             self.sim.set_simulation_dt(rendering_dt=self.dt)
+        self.sim.reset()
+        view=self.sim.physics_sim_view
+        if view is None or not view.is_valid:
+            raise RuntimeError("PhysX simulation view is invalid after reset.Check the Kit physics log.")
         print(f"[NavRL] PhysX dt = {self.dt:.8f}s, control dt = {self.dt * self.substeps:.8f}s")
 
     def install_terrain(self, meshes, origin):
@@ -255,7 +262,6 @@ class IsaacEnv(EnvBase):
                else mask.reshape(self.num_envs).nonzero().flatten())
         if ids.numel():
             self._reset_idx(ids)
-            self.sim.physics_sim_view.flush()
             self.sim.physics_sim_view.update_articulations_kinematic()
             self.progress_buf[ids] = 0
         return self._compute_state_and_obs()

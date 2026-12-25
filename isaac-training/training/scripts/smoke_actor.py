@@ -14,7 +14,8 @@ import platform
 import sys
 from pathlib import Path
 
-from isaac_runtime import ASSETS, ORBIT_GEOMETRY, backend, discover, prepare_paths, start_simulation
+from isaac_runtime import (ASSETS, ORBIT_GEOMETRY, backend,close_simulation,
+                            discover, prepare_paths, start_simulation)
 
 
 def runtime_preflight():
@@ -254,7 +255,6 @@ def check_51_physics(env):
         pos = initial[..., :3].clone()
         pos[..., 2] = 2.
         drone.set_world_poses(pos, initial[..., 3:7], ids)
-        env.sim.physics_sim_view.flush()
         env.sim.physics_sim_view.update_articulations_kinematic()
         throttle_sq = 1.15 * drone.params["mass"] * 9.81 / drone.rotors.KF.sum()
         command = (2 * throttle_sq - 1).expand(env.num_envs, 1, 4)
@@ -336,7 +336,7 @@ def run_isaac(cfg):
                 print("[NavRL smoke] " + report.get("status", "failed") + ": " + str(path), flush=True)
             finally:
                 if app is not None:
-                    app.close()
+                    close_simulation(app)
 
 
 if __name__ == "__main__":

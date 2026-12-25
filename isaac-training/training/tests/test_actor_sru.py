@@ -258,6 +258,26 @@ def test_repeated_packet_holds_memory_and_actor_ignores_privileged_truth(mode):
         torch.testing.assert_close(model._runtime_memory[0][1:], before[0][1:], atol=0, rtol=0)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA collector")
+def test_cuda_collector_preserves_checkpoint_buffers():
+    device = torch.device("cuda:0")
+    cfg, sensor = config("lidar_sru")
+    model = PPO(cfg, recurrent_spec().to(device),
+                UnboundedContinuousTensorSpec((1, 3), device=device), device,
+                step_dt=1 / 62, actor_sensor_cfg=sensor)
+    keys = set(model.state_dict())
+    assert "_actor_observation_signature" in keys
+    assert all(buf.device == device for buf in model.buffers())
+    collector = SyncDataCollector(PacketEnv(), model, frames_per_batch=16, total_frames=16,
+                                    env_device="cpu", policy_device=device, storing_device="cpu")
+    try:
+        state = copy.deepcopy(model.state_dict())
+        assert set(state) == keys
+        model.load_state_dict(state)
+    finally:
+        collector.shutdown()
+
+    
 @pytest.mark.parametrize("mode", ["lidar_sru", "lidar_lstm"])
 def test_checkpoint_runtime_isolation_and_eval_collector_reset(mode):
     model = recurrent_policy(mode)

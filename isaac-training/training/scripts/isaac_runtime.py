@@ -3,7 +3,7 @@ import importlib.util
 import os
 from pathlib import Path
 import sys
-
+import traceback
 THIRD_PARTY = Path(__file__).resolve().parents[2] / "third_party"
 OMNIDRONES = THIRD_PARTY / "OmniDrones"
 ASSETS = OMNIDRONES / "omni_drones" / "robots" / "assets" / "usd"
@@ -36,6 +36,21 @@ def prepare_paths():
             sys.path.insert(0, path)
 
 
+
+def close_simulation(app):
+    """close kit after reports and checkpoints have been written."""
+
+
+    error=sys.exc_info()[1]
+    if backend() == "5.1":
+        if error is not None:
+            traceback.print_exc()
+            app.app.post_uncancellable_quit(130 if isinstance(error, KeyboardInterrupt) else 1)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        app.close()
+
+
 def start_simulation(cfg):
     selected = backend()
     print(f"[NavRL] Isaac backend = {selected}, Python = {sys.executable}", flush=True)
@@ -56,10 +71,9 @@ def start_simulation(cfg):
     prepare_paths()
     from isaacsim import SimulationApp
     gpu = int(cfg.device.split(":")[1])
-    # Kit's default fast shutdown can terminate Python before Hydra propagates
-    # exceptions or smoke_actor writes its report.
+
     app = SimulationApp(dict(options, active_gpu=gpu, physics_gpu=gpu, multi_gpu=False,
-                             fast_shutdown=False))
+                             fast_shutdown=True))
     try:
         from isaacsim.core.version import get_version
         version = get_version()
@@ -72,5 +86,5 @@ def start_simulation(cfg):
         torch.cuda.set_device(gpu)
         return app
     except BaseException:
-        app.close()
+        close_simulation(app)
         raise
