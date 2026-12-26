@@ -323,7 +323,7 @@ def test_adapter_rotates_mount_and_rays_with_full_attitude():
         update=lambda *args, **kwargs: None)
     root = torch.zeros(2, 1, 13)
     root[:, 0, 3:7] = q
-    env = SimpleNamespace(actor_lidar_stream=make_stream(), actor_sensor_time=0., training=False,
+    env = SimpleNamespace(clean_critic_lidar=False, num_envs=2, actor_lidar_stream=make_stream(), actor_sensor_time=0., training=False,
         actor_lidar_sensor=sensor, cfg=SimpleNamespace(env_dyn=SimpleNamespace(num_obstacles=2)),
         dyn_obs_state=torch.tensor([[0., -.1, 3.], [30., 0, 0]]), dyn_obs_size=torch.ones(2, 3),
         device="cpu", root_state=root, target_pos=torch.zeros(2, 1, 3),
@@ -343,7 +343,7 @@ def test_real_env_adapter_occlusion_motion_and_legacy_buffer_isolation():
                              update=lambda *args, **kwargs: None)
     root = torch.zeros(2, 1, 13)
     root[:, :, 3] = 1
-    env = SimpleNamespace(actor_lidar_stream=make_stream(), actor_sensor_time=0., training=False,
+    env = SimpleNamespace(clean_critic_lidar=False, num_envs=2, actor_lidar_stream=make_stream(), actor_sensor_time=0., training=False,
         actor_lidar_sensor=sensor, cfg=SimpleNamespace(env_dyn=SimpleNamespace(num_obstacles=2)),
         dyn_obs_state=torch.tensor([[3., 0, 0], [30., 0, 0]]), dyn_obs_size=torch.ones(2, 3),
         device="cpu", root_state=root, target_pos=torch.zeros(2, 1, 3),
@@ -356,6 +356,14 @@ def test_real_env_adapter_occlusion_motion_and_legacy_buffer_isolation():
     env.actor_sensor_time = .1
     obs = adapter(env)
     torch.testing.assert_close(obs["actor_lidar"][:, 0, 0, 0], torch.tensor([.05, .225]))
+    # The privileged scan follows movement between Actor captures.
+    env.clean_critic_lidar = True
+    env.actor_sensor_time += .02
+    env.dyn_obs_state[0, 0] = 7
+    current = adapter(env)
+    torch.testing.assert_close(current["actor_scan_id"], obs["actor_scan_id"])
+    torch.testing.assert_close(current["actor_lidar"], obs["actor_lidar"])
+    torch.testing.assert_close(current["critic_lidar"][:, 0, 0, 0], torch.tensor([.05, .325]))
     torch.testing.assert_close(env.lidar_scan_clean, old)
 
 

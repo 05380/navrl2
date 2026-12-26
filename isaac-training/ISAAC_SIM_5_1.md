@@ -51,24 +51,29 @@ mini-batches 配置为 8，实际批数受可用序列数限制：两环境每�
 SRU/LSTM 检查点签名包含实际控制步长，旧步长权重不能直接加载到新默认配置；复现旧实验需匹配原步长及其他配置。
 已有 `dist/` ZIP 不会随源码修改自动更新，使用压缩包训练前需要重新打包。
 
-默认 `algo.critic.lidar_source=actor_shared`：Actor/Critic 共享同一份 1152 条雷达回波
-及 CNN、几何位置编码、自注意力。Critic 将池化后的 64 维空间特征与原 8 维状态、
-64 维动态障碍物特征融合，保留特权信息。Actor 仍不读取动态障碍物真值。
-两者共享雷达的噪声与延迟，动态障碍物描述和奖励计算保留原路径。
+默认 SRU 训练和 LSTM 对照使用 `algo.critic.lidar_source=privileged_clean` 和
+`algo.critic.use_actor_memory=false`。环境每个控制步查询 1152 条射线的当前静态及动态最近回波。
+到 Actor 采集时刻，环境将同一次查询的结果送入 10 Hz 噪声与延迟队列。
+Critic 使用当前干净回波，与 Actor 共用空间编码参数，分别计算特征。
 
-循环 Actor 只对新包执行状态融合；在线空间特征缓存遇到局部回合重置或权重变化会失效。
-PPO 每个 mini-batch 按当前权重重算去重后的扫描，Actor/Critic 损失共同训练空间主干，
-共享参数只由一个优化器更新一次。Critic 的 next-value 推理按 256 帧分块，
-可用 `algo.critic.bootstrap_batch_size` 调整；不推进 Actor 记忆。
-前馈对照的共享空间缓存用于在线采集，打散后的前馈 PPO 批次仍逐样本编码。
+前馈价值网络读取雷达特征、自身/目标状态、动态障碍物特征、Actor 扫描年龄与就绪标志。
+开启记忆对照时，价值网络额外读取决策时刻 h、c 的 detach 副本。
 
-共享 Critic 的检查点与旧独立 Critic 不兼容，加载时会明确拒绝。
-复现旧分支可加 `algo.critic.lidar_source=legacy`，并匹配原控制步长及其余配置。
-切换到新的共享 Critic 方案应从头训练。
+对照实验可使用相同种子、场景和采样预算，从头分别训练以下两组。
+
+```bash
+"$ISAAC_PY" navrl51.py train
+"$ISAAC_PY" navrl51.py train algo.critic.use_actor_memory=true
+```
+
+第一组为默认方案。第二组显式开启 Critic 的记忆输入，评估其检查点时也应指定 `algo.critic.use_actor_memory=true`。旧共享回波 SRU 检查点需同时指定
+`algo.critic.lidar_source=actor_shared algo.critic.use_actor_memory=false`，并匹配原控制步长。
+独立旧雷达 Critic 对应 `lidar_source=legacy` 和关闭记忆。前馈配置 `train_actor_lidar`
+默认使用旧共享回波 Critic，比较记忆收益时使用上面的两组 SRU 命令。
 
 ## 实现和验证范围
 
-5.1 使用原生 SimulationContext、GridCloner 和 PhysX 关节张量，复用 Hummingbird USD、旋翼模型和 Lee 控制器。地形沿用项目障碍物与墙体生成函数和仓库中的纯 NumPy 高度场转换，射线由 Sim 自带的 Warp 计算。默认 Actor/Critic 共享全姿态 1152 条射线；仅偏航旋转的旧 144 条射线仍用于奖励、判碰和旧 Critic 对照，不接入默认 Critic 网络。动态障碍物的状态张量仍负责雷达求交、奖励和判碰，几何显示按需创建。实际时间步以启动日志为准。
+5.1 使用原生 SimulationContext、GridCloner 和 PhysX 关节张量，复用 Hummingbird USD、旋翼模型和 Lee 控制器。地形沿用项目障碍物与墙体生成函数和仓库中的纯 NumPy 高度场转换，射线由 Sim 自带的 Warp 计算。默认两条路径均采用全姿态 1152 条射线；仅偏航旋转的旧 144 条射线仍用于奖励、判碰和旧 Critic 对照，不接入默认 Critic 网络。动态障碍物的状态张量仍负责雷达求交、奖励和判碰，几何显示按需创建。实际时间步以启动日志为准。
 
 本地能检验 USD 资产、Warp CPU、任务、采集器、PPO 和检查点流程。目标机还要验证 Kit 启动、GPU 物理、射线、所需显存和可选视频。两个仿真版本的轨迹和训练成绩需要分别测量。
 

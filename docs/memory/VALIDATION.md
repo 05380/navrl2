@@ -87,6 +87,14 @@ python -m pytest -q training/tests
 默认共享主干、状态 Query 和特权 Critic 的梯度路径测试通过；旧独立 Critic 仍可选择。
 真实 GPU 物理/显存/吞吐、长期训练稳定性和成功率待目标机实验。
 
+## V-006 · 特权观测与 Actor 记忆（2026-12-26）
+
+本机 macOS CPU，基线 `152eab8` 加本轮工作树改动。仓库根目录运行
+`/private/tmp/navrl51-311/bin/python -m pytest -q --tb=short --disable-warnings isaac-training/training/tests`。
+144 项通过，1 项 CUDA 专用测试跳过。包含模拟 PhysX 的采集与 PPO，以及
+[逐步价值、超时和梯度测试](../../isaac-training/training/tests/test_privileged_memory.py)。
+目标机吞吐、显存和多种子训练成绩待测。
+
 ## 以后每次验证应保留什么
 
 | 字段 | 内容 |

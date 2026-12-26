@@ -321,7 +321,8 @@ def test_hydra_stage3_profile_keeps_sensor_reward_and_critic_settings():
     assert not new.algo.feature_extractor.auxiliary.enabled
     assert not new.algo.feature_extractor.behavior_cloning.enabled
     assert new.sensor == baseline.sensor and new.reward == baseline.reward
-    assert new.algo.critic == baseline.algo.critic
+    assert new.algo.critic.lidar_source == "privileged_clean" and not new.algo.critic.use_actor_memory
+    assert baseline.algo.critic.lidar_source == "actor_shared" and not baseline.algo.critic.use_actor_memory
 
 
 def test_ordinary_lstm_matches_torch_lstm_cell():

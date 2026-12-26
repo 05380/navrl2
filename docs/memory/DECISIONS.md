@@ -86,6 +86,14 @@ Actor 保留自身状态 Query 与 SRU；Critic 池化空间 Token 后结合原�
 证据见 [阶段 3.3](../../isaac-training/training/docs/actor_sru_plan.md)、
 [专项测试](../../isaac-training/training/tests/test_shared_lidar.py) 和 [会话记录](sessions/2026-12-25-shared-lidar.md)。
 
+## D-008 · 特权观测加 Actor 记忆（2026-12-26）
+
+依用户确认，D-007 的共享回波作为对照保留。循环 Actor 的默认 Critic 每控制步读取当前干净雷达，
+使用同一空间编码器的权重。h、c 来自 Actor 处理当前观测后的决策状态，价值网络读取其 detach 副本。
+关闭记忆对照保留相同的雷达、动态障碍物和时间信息。见 [训练说明](../../isaac-training/ISAAC_SIM_5_1.md)。
+
+2026-12-26 默认组更新。按用户要求，SRU/LSTM 默认关闭 Critic 的记忆输入，显式设为 true 用于研究记忆收益。两组共用相同干净特权观测。
+
 ## 新决策记录格式
 
 新增条目注明编号、日期、现行或已替代状态、用户依据或工程依据、选择原因、

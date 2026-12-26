@@ -401,6 +401,7 @@ class NavigationEnv(IsaacEnv):
         # keep their original shapes, ranges and measurement path.
         self.actor_lidar_cfg = cfg.sensor.get("actor_lidar", {})
         self.actor_lidar_enabled = bool(self.actor_lidar_cfg.get("enabled", False))
+        self.clean_critic_lidar = cfg.algo.critic.get("lidar_source") == "privileged_clean"
         self.actor_lidar_sensor = None
         self.actor_lidar_stream = None
         self.actor_sensor_time = 0.0
@@ -1140,6 +1141,8 @@ class NavigationEnv(IsaacEnv):
                                 int(self.actor_lidar_cfg.get("vertical_bins", 16))),
                 "actor_state": (14,), "actor_scan_age": (1,), "actor_scan_ready": (1,),
             }
+            if self.clean_critic_lidar:
+                actor_shapes["critic_lidar"] = actor_shapes["actor_lidar"]
             for name, shape in actor_shapes.items():
                 self.observation_spec["agents", "observation", name] = UnboundedContinuousTensorSpec(
                     (self.num_envs, *shape), device=self.device)
@@ -1723,7 +1726,9 @@ class NavigationEnv(IsaacEnv):
         """
         stream = self.actor_lidar_stream
         stream.set_training(self.training)
-        ids = stream.due(self.actor_sensor_time)
+        due = stream.due(self.actor_sensor_time)
+        ids = (torch.arange(self.num_envs, device=self.device) if self.clean_critic_lidar else due)
+        clean_scan = None
         if ids.numel():
             sensor = self.actor_lidar_sensor
             # Acquisition is scheduled by elapsed physics time. Force a fresh
@@ -1743,10 +1748,20 @@ class NavigationEnv(IsaacEnv):
                     cylinders, stream.max_range,
                 )
                 ranges = torch.minimum(static_ranges, dynamic_ranges)
+            if self.clean_critic_lidar:
+                distance = ranges.reshape(-1, stream.h, stream.v)
+                valid = torch.isfinite(distance) & (distance >= stream.min_range) & (distance <= stream.max_range)
+                normalized = torch.where(valid, distance / stream.max_range, 1.0)
+                clean_scan = torch.stack((normalized, valid.float()), dim=1)
+                ranges = ranges[due]
+        if due.numel():
             body_state = actor_body_state(
-                self.root_state[ids, 0], self.target_pos[ids, 0], self.target_dir[ids, 0])
-            stream.capture(ids, ranges, body_state, self.actor_sensor_time, self.training)
-        return stream.observation(self.actor_sensor_time)
+                self.root_state[due, 0], self.target_pos[due, 0], self.target_dir[due, 0])
+            stream.capture(due, ranges, body_state, self.actor_sensor_time, self.training)
+        observation = stream.observation(self.actor_sensor_time)
+        if clean_scan is not None:
+            observation["critic_lidar"] = clean_scan
+        return observation
     
     # get current states/observation
     def _compute_state_and_obs(self):

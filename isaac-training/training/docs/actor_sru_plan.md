@@ -278,7 +278,7 @@ python smoke_actor.py --preflight
 # 每种模式使用相同的短程检查配置。
 python smoke_actor.py
 python smoke_actor.py algo.actor.observation_mode=lidar_lstm
-python smoke_actor.py algo.actor.observation_mode=lidar_attention
+python smoke_actor.py algo.actor.observation_mode=lidar_attention algo.critic.use_actor_memory=false
 ```
 
 - 默认2环境，每批64控制步，共2批、256个transition；每批执行1个PPO epoch。

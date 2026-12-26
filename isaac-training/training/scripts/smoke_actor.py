@@ -4,7 +4,7 @@ Examples (original Isaac environment):
     python smoke_actor.py --preflight
     python smoke_actor.py
     python smoke_actor.py algo.actor.observation_mode=lidar_lstm
-    python smoke_actor.py algo.actor.observation_mode=lidar_attention
+    python smoke_actor.py algo.actor.observation_mode=lidar_attention algo.critic.use_actor_memory=false
 """
 import copy
 from importlib import metadata
@@ -224,8 +224,9 @@ def run_smoke_checks(policy, collector, batches=2):
         _require(update_count > 0, "No recurrent memory update was exercised.")
     # Also check deployable Actor-only input and checkpoint reload determinism.
     probe = data[:, -1].select(("agents", "observation")).clone()
-    for name in ("lidar", "state", "dynamic_obstacle"):
-        probe.del_(("agents", "observation", name))
+    for name in ("lidar", "state", "dynamic_obstacle", "critic_lidar"):
+        if name in probe["agents", "observation"].keys():
+            probe.del_(("agents", "observation", name))
     probe["agents", "observation", "actor_is_init"].fill_(True)
     state = copy.deepcopy(policy.state_dict())
     policy.reset_memory()

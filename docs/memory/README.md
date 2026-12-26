@@ -57,6 +57,7 @@ python3 tools/project_memory.py check
 | 2026-12-24 | [建立记忆机制](sessions/2026-12-24-memory-bootstrap.md) | 文档、规则、检查工具 |
 | 2026-12-25 | [50 Hz 与训练分批](sessions/2026-12-25-control-50hz.md) | 参数、Critic 链路、并行开销、CPU 回归 |
 | 2026-12-25 | [重复包编码与共享 Critic](sessions/2026-12-25-shared-lidar.md) | 计算复用、梯度/缓存验证、检查点兼容 |
+| 2026-12-26 | [特权观测与 Actor 记忆](sessions/2026-12-26-privileged-memory.md) | 观测、价值回放、超时与消融 |
 
 ## 历史资料
 

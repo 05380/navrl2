@@ -28,10 +28,16 @@ class PPO(TensorDictModuleBase):
         self._runtime_memory = None  # Not a buffer: never copied by weight synchronization.
         self._spatial_cache = None  # Local inference cache, never checkpointed/copied as weights.
         lidar_source = str(cfg.critic.get("lidar_source", "legacy"))
-        if lidar_source not in ("legacy", "actor_shared"):
-            raise ValueError("critic.lidar_source must be legacy or actor_shared.")
+        if lidar_source not in ("legacy", "actor_shared", "privileged_clean"):
+            raise ValueError("critic.lidar_source must be legacy, actor_shared or privileged_clean.")
         self.shared_lidar = lidar_source == "actor_shared"
-        if self.shared_lidar and self.actor_observation_mode == "legacy":
+        self.clean_lidar = lidar_source == "privileged_clean"
+        self.use_actor_memory = bool(cfg.critic.get("use_actor_memory", False))
+        if self.use_actor_memory and not (self.clean_lidar and self.is_recurrent):
+            raise ValueError("critic.use_actor_memory requires privileged_clean and a recurrent Actor.")
+        if self.clean_lidar and ("agents", "observation", "critic_lidar") not in observation_spec.keys(True, True):
+            raise ValueError("privileged_clean requires current critic_lidar observations.")
+        if (self.shared_lidar or self.clean_lidar) and self.actor_observation_mode == "legacy":
             raise ValueError("actor_shared Critic requires a LiDAR Actor.")
         self.bootstrap_batch_size = int(cfg.critic.get("bootstrap_batch_size", 256))
         if self.bootstrap_batch_size < 1:
@@ -88,6 +94,9 @@ class PPO(TensorDictModuleBase):
                 signature += [hidden, 1, float(step_dt if step_dt is not None else .016)]
                 self._actor_observation_signature = torch.tensor(signature, dtype=torch.float64, device=device)
 
+            if self.clean_lidar:
+                self.register_buffer("_critic_observation_signature",
+                                     torch.tensor([2, d_model, int(self.use_actor_memory)], device=device))
             if self.shared_lidar:
                 self.register_buffer("_critic_observation_signature",
                                      torch.tensor([1, d_model], device=device))
@@ -133,13 +142,15 @@ class PPO(TensorDictModuleBase):
             )
 
         # Feature extractor
-        lidar_modules = [] if self.shared_lidar else [
+        lidar_modules = [] if self.shared_lidar or self.clean_lidar else [
             TensorDictModule(feature_extractor_network, [("agents", "observation", "lidar")], ["_cnn_feature"])]
         self.feature_extractor = TensorDictSequential(
             *lidar_modules,
             TensorDictModule(dynamic_obstacle_network, [("agents", "observation", "dynamic_obstacle")], ["_dynamic_obstacle_feature"]),
-            CatTensors(["_shared_lidar_feature" if self.shared_lidar else "_cnn_feature",
-                        ("agents", "observation", "state"), "_dynamic_obstacle_feature"], "_feature", del_keys=False),
+            CatTensors(["_shared_lidar_feature" if self.shared_lidar or self.clean_lidar else "_cnn_feature",
+                        ("agents", "observation", "state"), "_dynamic_obstacle_feature"]
+                       + (["_critic_timing"] if self.clean_lidar else [])
+                       + (["_critic_memory"] if self.use_actor_memory else []), "_feature", del_keys=False),
             TensorDictModule(make_mlp([256, 256]), ["_feature"], ["_feature"]),
         ).to(self.device)
 
@@ -283,7 +294,7 @@ class PPO(TensorDictModuleBase):
 
     def __call__(self, tensordict):
         if self.actor_feature_extractor is not None:
-            self._actor_features_online(tensordict, with_critic=self.shared_lidar)
+            self._actor_features_online(tensordict, with_critic=self.shared_lidar, save_memory=self.use_actor_memory)
         self._critic_features(tensordict, shared_precomputed=self.shared_lidar)
         self.actor(tensordict)
         self.critic(tensordict)
@@ -313,6 +324,12 @@ class PPO(TensorDictModuleBase):
             h[mask], c[mask], packet[mask] = 0, 0, -1
 
     def _critic_features(self, td, shared_precomputed=False):
+        if self.clean_lidar:
+            obs = td["agents", "observation"]
+            encoder = self.actor_feature_extractor.module
+            td["_shared_lidar_feature"] = encoder.encode_scan(obs["critic_lidar"]).mean(-2)
+            td["_critic_timing"] = torch.cat((torch.log1p(obs["actor_scan_age"].clamp_min(0)),
+                                             obs["actor_scan_ready"]), dim=-1)
         if self.shared_lidar and not shared_precomputed:
             scan = td["agents", "observation", "actor_lidar"]
             td["_shared_lidar_feature"] = self.actor_feature_extractor.module.encode_scan(scan).mean(-2)
@@ -343,7 +360,7 @@ class PPO(TensorDictModuleBase):
                                self._shared_encoder_revision.clone(), versions)
         return tokens
 
-    def _actor_features_online(self, td, with_critic=False):
+    def _actor_features_online(self, td, with_critic=False, save_memory=False):
         obs = td["agents", "observation"]
         encoder = self.actor_feature_extractor.module
         if not self.is_recurrent:
@@ -380,6 +397,10 @@ class PPO(TensorDictModuleBase):
         td["rnn_h"], td["rnn_c"] = h.detach().clone(), c.detach().clone()
         td["rnn_reset"], td["rnn_update"] = reset.clone(), update.clone()
         h, c = self.actor_memory.masked_step(x, h, c, reset, update)
+        if save_memory:
+            # Public key survives collection for timeout / rollout-end bootstrap.
+            td["decision_memory"] = torch.cat((h.detach(), c.detach()), -1)
+            td["_critic_memory"] = td["decision_memory"]
         td["_actor_feature"] = self._memory_features(h, obs)
         self._runtime_memory = (h.detach(), c.detach(), torch.where(update, packet, last_packet).detach().clone())
 
@@ -415,11 +436,16 @@ class PPO(TensorDictModuleBase):
         x = x.reshape(batch, steps, -1)
         h, c = sequence["rnn_h"][:, 0].detach(), sequence["rnn_c"][:, 0].detach()
         features = []
+        critic_memory = []
         for t in range(steps):
             active = valid[:, t, None]
             h, c = self.actor_memory.masked_step(x[:, t], h, c,
                 sequence["rnn_reset"][:, t] & active, sequence["rnn_update"][:, t] & active)
+            if self.use_actor_memory:
+                critic_memory.append(torch.cat((h.detach(), c.detach()), -1))
             features.append(self._memory_features(h, sequence[:, t]["agents", "observation"]))
+        if self.use_actor_memory:
+            sequence["_critic_memory"] = torch.stack(critic_memory, dim=1)
         return torch.stack(features, 1)
 
     def _world_action(self, tensordict):
@@ -447,10 +473,10 @@ class PPO(TensorDictModuleBase):
         elif incoming is not None or has_actor_encoder:
             raise ValueError("LiDAR checkpoint requires actor.observation_mode matching its attention/SRU/LSTM architecture.")
         critic_signature = state_dict.get("_critic_observation_signature")
-        if ((critic_signature is not None) != self.shared_lidar
-                or (self.shared_lidar and not torch.equal(
+        if ((critic_signature is not None) != (self.shared_lidar or self.clean_lidar)
+                or ((self.shared_lidar or self.clean_lidar) and not torch.equal(
                     critic_signature.to(self._critic_observation_signature), self._critic_observation_signature))):
-            raise ValueError("Critic LiDAR signature mismatch; match critic.lidar_source to the checkpoint.")
+            raise ValueError("Critic LiDAR signature mismatch; match critic.lidar_source and use_actor_memory to the checkpoint.")
         self.validate_checkpoint_dynamic_encoder(state_dict)
         result = super().load_state_dict(state_dict, strict=strict)
         self.reset_memory()
@@ -596,8 +622,40 @@ class PPO(TensorDictModuleBase):
         ]
 
     @torch.no_grad()
+    def _privileged_next_values(self, rollout):
+        # Adjacent transitions within a trajectory already contain V(next)
+        # under the collection weights. True terminals have zero bootstrap.
+        nxt = rollout["next"]
+        values = torch.zeros_like(rollout["state_value"])
+        done = nxt["done"].squeeze(-1)
+        values[:, :-1] = torch.where(done[:, :-1, None], 0., rollout["state_value"][:, 1:])
+        boundary = done.clone()
+        boundary[:, -1] = True
+        rows, steps = (boundary & ~nxt["terminated"].squeeze(-1)).nonzero(as_tuple=True)
+        for start in range(0, rows.numel(), self.bootstrap_batch_size):
+            i = rows[start:start + self.bootstrap_batch_size]
+            t = steps[start:start + self.bootstrap_batch_size]
+            sample = nxt[i, t]
+            if self.use_actor_memory:
+                # Advance a local copy to the terminal/last next observation.
+                # The collector's live SRU must not consume this packet twice.
+                h, c = rollout["decision_memory"][i, t].chunk(2, -1)
+                obs = sample["agents", "observation"]
+                reset = obs["actor_is_init"].bool()
+                current_packet = rollout["agents", "observation", "actor_scan_id"][i, t]
+                update = obs["actor_scan_ready"].bool() & (reset | (obs["actor_scan_id"] != current_packet))
+                self.actor_feature_extractor(sample)
+                h, c = self.actor_memory.masked_step(sample["_actor_embedding"], h, c, reset, update)
+                sample["_critic_memory"] = torch.cat((h, c), -1)
+            self._critic_features(sample)
+            values[i, t] = self.critic(sample)["state_value"]
+        return values
+
+    @torch.no_grad()
     def _next_values(self, tensordict):
         """Bootstrap without mutating online Actor memory or its token cache."""
+        if self.clean_lidar:
+            return self._privileged_next_values(tensordict)
         nxt = tensordict["next"]
         flat = nxt.reshape(-1)
         if not self.shared_lidar:

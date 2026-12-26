@@ -4,6 +4,9 @@ defaults:
   - _self_
 
 algo:
+  critic:
+    lidar_source: privileged_clean
+    use_actor_memory: false
   actor:
     observation_mode: lidar_sru
     recurrent:
